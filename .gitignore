@@ -1,0 +1,77 @@
+#build output
+/target/
+**/target/
+
+# macOS metadata
+.DS_Store
+**/.DS_Store
+._*
+**/._*
+__MACOSX/
+**/__MACOSX/
+
+.AppleDouble
+.LSOverride
+
+# macOS filesystem metadata
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# macOS custom folder icons
+Icon?
+
+# Finder temporary files
+.DocumentRevisions-V100
+.TemporaryItems
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+
+# IDE / editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+
+# Rust tooling / coverage
+*.profraw
+*.profdata
+coverage/
+tarpaulin-report.html
+cobertura.xml
+
+# Temporary / generated files
+*.tmp
+*.temp
+*.bak
+*.log
+
+# Local environment/config overrides
+.env
+.env.*
+!.env.example
+
+# Python artifacts used by bindings/tests
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Native build artifacts
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.a
+*.lib
+
+# Generated packaging
+*.zip
+*.tar
+*.tar.gz

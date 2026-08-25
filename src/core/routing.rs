@@ -1,26 +1,29 @@
-// src/routing.rs
+// Allowed-IP routing table.
+
 use ipnet::IpNet;
 use patricia_tree::PatriciaMap;
 use std::net::IpAddr;
-use std::sync::RwLock;
+use parking_lot::RwLock;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cidr {
     pub address: IpAddr,
     pub prefix: u8,
 }
 
 impl Cidr {
-    pub fn from_string(s: &str) -> Self {
-        let net: IpNet = s.parse().expect("Invalid CIDR format");
-        Cidr {
+    pub fn try_from_string(s: &str) -> Result<Self, String> {
+        let net: IpNet = s.parse().map_err(|_| format!("invalid CIDR: {s}"))?;
+        Ok(Cidr {
             address: net.addr(),
             prefix: net.prefix_len(),
-        }
+        })
     }
 
-    // Converts the CIDR into a binary string representation (e.g., "11000000...")
-    // used as the key for the Patricia Trie.
+    pub fn from_string(s: &str) -> Self {
+        Self::try_from_string(s).expect("Invalid CIDR format")
+    }
+
     pub fn to_bit_string(&self) -> String {
         let bytes = match self.address {
             IpAddr::V4(ip) => ip.octets().to_vec(),
@@ -30,7 +33,6 @@ impl Cidr {
         for byte in bytes {
             bit_str.push_str(&format!("{:08b}", byte));
         }
-        // Slice to the prefix length
         bit_str[0..self.prefix as usize].to_string()
     }
 }
@@ -51,9 +53,9 @@ impl<T: Clone> RoutingTable<T> {
     pub fn insert(&self, cidr: &Cidr, value: T) {
         let key = cidr.to_bit_string();
         let mut guard = if cidr.address.is_ipv4() {
-            self.ipv4.write().unwrap()
+            self.ipv4.write()
         } else {
-            self.ipv6.write().unwrap()
+            self.ipv6.write()
         };
         guard.insert(key, value);
     }
@@ -61,15 +63,14 @@ impl<T: Clone> RoutingTable<T> {
     pub fn remove(&self, cidr: &Cidr) {
         let key = cidr.to_bit_string();
         let mut guard = if cidr.address.is_ipv4() {
-            self.ipv4.write().unwrap()
+            self.ipv4.write()
         } else {
-            self.ipv6.write().unwrap()
+            self.ipv6.write()
         };
         guard.remove(&key);
     }
 
     pub fn find_best_match(&self, addr: IpAddr) -> Option<T> {
-        // Create a full-length prefix for the destination address to search the trie
         let full_prefix = if addr.is_ipv4() { 32 } else { 128 };
         let search_cidr = Cidr {
             address: addr,
@@ -78,22 +79,20 @@ impl<T: Clone> RoutingTable<T> {
         let key = search_cidr.to_bit_string();
 
         let guard = if addr.is_ipv4() {
-            self.ipv4.read().unwrap()
+            self.ipv4.read()
         } else {
-            self.ipv6.read().unwrap()
+            self.ipv6.read()
         };
 
-        // get_longest_common_prefix returns the value associated with the longest prefix of `key`
-        // that exists in the map. This effectively performs Longest Prefix Match (LPM).
         guard.get_longest_common_prefix(&key).map(|(_k, v)| v.clone())
     }
 
     pub fn clear(&self) {
-        self.ipv4.write().unwrap().clear();
-        self.ipv6.write().unwrap().clear();
+        self.ipv4.write().clear();
+        self.ipv6.write().clear();
     }
 
     pub fn size(&self) -> usize {
-        self.ipv4.read().unwrap().len() + self.ipv6.read().unwrap().len()
+        self.ipv4.read().len() + self.ipv6.read().len()
     }
 }

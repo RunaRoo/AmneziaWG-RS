@@ -12,25 +12,27 @@ pub enum Message {
 
 impl Message {
     // Attempts to parse a Standard WireGuard message.
-    // Returns None if the message type is unknown (Which can indicate AmneziaWG obfuscated packet)
+    // Returns None if the message type is unknown or the length is invalid.
     pub fn from_bytes(bytes: Bytes) -> Option<Self> {
         if bytes.len() < 4 {
             return None;
         }
 
-        //little-endian u32
-        // Type 1: Initiation
-        // Type 2: Response
-        // Type 3: Cookie Reply
-        // Type 4: Data
-        // This is first byte
-        let type_id = bytes[0];
+        let type_id = u32::from_le_bytes(bytes[..4].try_into().ok()?);
 
         match type_id {
-            1 => Some(Message::HandshakeInitiation(HandshakeInitiationMessage::from_bytes(&bytes))),
-            2 => Some(Message::HandshakeResponse(HandshakeResponseMessage::from_bytes(&bytes))),
-            3 => Some(Message::CookieReply(CookieReplyMessage::from_bytes(&bytes))),
-            4 => Some(Message::Data(DataMessage::from_bytes(&bytes))),
+            1 if bytes.len() >= 148 => {
+                Some(Message::HandshakeInitiation(HandshakeInitiationMessage::from_bytes(&bytes)))
+            }
+            2 if bytes.len() == 92 => {
+                Some(Message::HandshakeResponse(HandshakeResponseMessage::from_bytes(&bytes)))
+            }
+            3 if bytes.len() == 64 => {
+                Some(Message::CookieReply(CookieReplyMessage::from_bytes(&bytes)))
+            }
+            4 if bytes.len() >= 32 => {
+                Some(Message::Data(DataMessage::from_bytes(&bytes)))
+            }
             _ => None,
         }
     }
@@ -44,13 +46,15 @@ pub struct HandshakeInitiationMessage {
     pub encrypted_timestamp: Bytes,
     pub mac1: Bytes,
     pub mac2: Bytes,
-    // The actual header value used on the wire (Standard 1 or Amnezia Magic H1).
+    // Optional bytes after the fixed WireGuard initiation. PQ peers use
+    // u16 ciphertext_length || ciphertext; AWG random trailer bytes may follow.
+    pub extension: Bytes,
     pub wire_header: u32,
 }
 
 impl HandshakeInitiationMessage {
     pub fn to_bytes(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(148);
+        let mut buf = BytesMut::with_capacity(148 + self.extension.len());
         buf.put_u32_le(self.wire_header);
         buf.put_u32_le(self.sender_index);
         buf.put_slice(&self.unencrypted_ephemeral.0);
@@ -58,12 +62,20 @@ impl HandshakeInitiationMessage {
         buf.put_slice(&self.encrypted_timestamp);
         buf.put_slice(&self.mac1);
         buf.put_slice(&self.mac2);
+        buf.put_slice(&self.extension);
         buf.freeze()
     }
 
-    pub fn bytes_for_macs(&self) -> Bytes {
-        // MAC1 covers everything up to the MAC fields (148 - 16 - 16 = 116 bytes)
+    pub fn bytes_for_mac1(&self) -> Bytes {
         self.to_bytes().slice(..116)
+    }
+
+    pub fn bytes_for_mac2(&self) -> Bytes {
+        self.to_bytes().slice(..132)
+    }
+
+    pub fn bytes_for_macs(&self) -> Bytes {
+        self.bytes_for_mac1()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Self {
@@ -82,6 +94,7 @@ impl HandshakeInitiationMessage {
         cursor.copy_to_slice(&mut mac1);
         let mut mac2 = [0; 16];
         cursor.copy_to_slice(&mut mac2);
+        let extension = Bytes::copy_from_slice(cursor);
 
         Self {
             sender_index,
@@ -90,6 +103,7 @@ impl HandshakeInitiationMessage {
             encrypted_timestamp: Bytes::from(timestamp.to_vec()),
             mac1: Bytes::from(mac1.to_vec()),
             mac2: Bytes::from(mac2.to_vec()),
+            extension,
             wire_header,
         }
     }
@@ -120,9 +134,16 @@ impl HandshakeResponseMessage {
         buf.freeze()
     }
 
-    pub fn bytes_for_macs(&self) -> Bytes {
-        // MAC1 covers header -> encrypted_nothing (92 - 16 - 16 = 60 bytes)
+    pub fn bytes_for_mac1(&self) -> Bytes {
         self.to_bytes().slice(..60)
+    }
+
+    pub fn bytes_for_mac2(&self) -> Bytes {
+        self.to_bytes().slice(..76)
+    }
+
+    pub fn bytes_for_macs(&self) -> Bytes {
+        self.bytes_for_mac1()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Self {

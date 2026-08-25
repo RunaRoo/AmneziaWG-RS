@@ -1,183 +1,205 @@
 # 🦀 Wireguard-W-RS
 
-A high-performance, pure Rust implementation of the WireGuard® and AmneziaWG protocols.
+A high-performance, library-first Rust implementation of WireGuard® and AmneziaWG.
 
-Wireguard-W-RS is a lightweight, standalone VPN server designed for efficiency and stealth. Built entirely in Rust using the smol async runtime, it offers a memory-safe alternative to C-based implementations with minimal resource footprint.
-
-Ideally suited for low-end VPS environments or embedded systems, it supports both standard WireGuard clients and AmneziaWG obfuscation to bypass Deep Packet Inspection (DPI) 🛡️.
+Wireguard-W-RS 1.0.0 focuses on protocol correctness, efficient multi-peer operation, AmneziaWG 3.1 support, reusable library interfaces, and optional experimental ML-KEM hybrid handshakes.
 
 ## ✨ Key Features
 
-- **Pure Rust Architecture**: Built for memory safety and concurrency without legacy baggage.
+- **Pure Rust core** with a small Linux CLI frontend.
+- **WireGuard protocol** with NoiseIK, cookies, replay protection, routing, roaming, and rekeying.
+- **AmneziaWG 3.1 configuration** including S1-S4, H1-H4 ranges, Jc/Jmin/Jmax, I1-I5, Header Protection, ContentPaddingAddition, randomized timers, RandomTrailers, and DisableCookies.
+- **Library-first build**: Rust `rlib`, C-compatible `cdylib`, and optional Python bindings.
+- **Optional ML-KEM**: ML-KEM-512 and ML-KEM-768 handshake support behind the `pqc` feature.
+- **smol-based asynchronous core** with bounded queues and parallel cryptographic workers.
+- **Observability** with runtime logging and optional statistics output.
 
-- **Protocol Support**:
-  - Standard WireGuard: Fully compatible with official clients.
-  - AmneziaWG (v1): Native support for packet obfuscation (requires `--features amnezia`).
 
-- **Ultra-Lightweight**:
-  - Binary size: ~2MB (static build).
-  - Memory usage: ~4-5MB RAM under normal load.
+## 🛠️ Building
 
-- **Asynchronous Core**: Powered by the smol runtime for high-throughput, non-blocking I/O.
+Standard build:
 
-- **Portable & Standalone**:
-  - Zero external dependencies.
-  - Excellent support for linux-musl compilation to avoid glibc version conflicts on older systems.
-
-- **Observability**: Built-in real-time statistics dumping and file-based logging.
-
-⚠️ **Note**: This software is primarily designed and tested as a Server. Client mode is experimental. Windows support is currently stubbed; Linux is the target platform.
-
-## 🛠️ Installation & Building
-
-### Prerequisites
-
-You will need the Rust toolchain installed.
-
-### 1. Standard Build (Vanilla WireGuard)
-
-If you require only standard WireGuard protocol support:
-
+```bash
 cargo build --release
+```
 
-If you require AmneziaWG protocol support:
+AmneziaWG build:
 
-cargo build --features amnezia --release
+```bash
+cargo build --release --features amnezia
+```
 
-# --- Standard WireGuard Settings ---
+AmneziaWG with experimental ML-KEM support:
 
-See official wireguard docs for more info:
+```bash
+cargo build --release --features amnezia,pqc
+```
 
-https://www.wireguard.com/
+Python bindings:
 
+```bash
+cargo build --release --features amnezia,python
+```
+
+C ABI:
+
+```bash
+cargo build --release --features amnezia,c-api
+```
+
+## Standard WireGuard configuration
+
+```ini
+[Interface]
 PrivateKey = YOUR_SERVER_PRIVATE_KEY
-
 ListenPort = 51820
-
 Address = 10.0.0.1/24
-
 MTU = 1420
 
-PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
-
-PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE
-
-# --- AmneziaWG Obfuscation Settings (Optional) ---
-
-See official AmneziaWG docs for more info:
-
-https://docs.amnezia.org/documentation/amnezia-wg/
-
-# These values mimic the AmneziaWG v1 protocol spec
-
-Jc = 4            # Junk Packet Count (random dummy packets to send)
-
-Jmin = 40         # Minimum size of junk packets
-
-Jmax = 70         # Maximum size of junk packets
-
-S1 = 0            # Init Packet Padding bytes
-
-S2 = 0            # Response Packet Padding bytes
-
-H1 = 1            # Magic Header for Handshake Initiation
-
-H2 = 2            # Magic Header for Handshake Response
-
-H3 = 3            # Magic Header for Cookie Reply
-
-H4 = 4            # Magic Header for Data Transport
-
 [Peer]
-
 PublicKey = CLIENT_PUBLIC_KEY
-
-PresharedKey = Optional PSK
-
 AllowedIPs = 10.0.0.2/32
+PersistentKeepalive = 25
+```
+
+## AmneziaWG 3.1 configuration
+
+```ini
+[Interface]
+PrivateKey = YOUR_SERVER_PRIVATE_KEY
+ListenPort = 51820
+Address = 10.0.0.1/24
+MTU = 1420
+
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 32
+S2 = 32
+S3 = 32
+S4 = 32
+H1 = 1000000-2000000
+H2 = 2000001-3000000
+H3 = 3000001-4000000
+H4 = 4000001-5000000
+HeaderProtectionKey = SHARED_32_BYTE_BASE64_KEY
+ContentPaddingAddition = 0-64
+RekeyAfterTime = 105-145
+RekeyTimeout = 4-7
+RejectAfterTime = 170-190
+KeepaliveTimeout = 8-14
+InfiniteHandshakes = true
+MaxHandshakeAttempts = 0
+RandomTrailers = true
+DisableCookies = false
 
 [Peer]
+PublicKey = CLIENT_PUBLIC_KEY
+AllowedIPs = 10.0.0.2/32
+PersistentKeepalive = 20-30
+```
 
-AmneziaWG Client
+When `HeaderProtectionKey` is configured, `S1`, `S2`, `S3`, and `S4` must each be at least 12 bytes.
 
-PublicKey = CLIENT_2_PUBLIC_KEY
+## Experimental ML-KEM
 
-AllowedIPs = 10.0.0.3/32
+ML-KEM is optional and is selected by key presence. 
 
-PresharedKey = OPTIONAL_PSK
+ML-KEM-512:
 
-# 🚀 Usage:
-Wireguard-W-RS is a single-binary application.Command Line Interface./wireguard-w-rs [FLAGS] [CONFIG_PATH] [COMMAND]
+```ini
+[Interface]
+MLKEM512PrivateKey = SERVER_MLKEM512_PRIVATE_KEY
 
-Flags--log-level <LEVEL>: Set verbosity (error, warn, info, debug, trace). Default: info.
+[Peer]
+MLKEM512PublicKey = CLIENT_MLKEM512_PUBLIC_KEY
+```
 
---log-to-file <PATH>: Append logs to a specific file in addition to stdout.
+ML-KEM-768:
 
---print-stats: Enable periodic writing of traffic statistics to stats.interface_name.txt.
+```ini
+[Interface]
+MLKEM768PrivateKey = SERVER_MLKEM768_PRIVATE_KEY
 
-Utility Commands
+[Peer]
+MLKEM768PublicKey = CLIENT_MLKEM768_PUBLIC_KEY
+```
 
-genkey: Generate a new Curve25519 pkeypair (Private + Public).
+ML-KEM-512 and ML-KEM-768 cannot be mixed on the same interface. Classical peers may coexist with ML-KEM peers. A peer configured with an ML-KEM public key requires ML-KEM and does not silently downgrade.
 
-pubkey: Calculate the public key from a private key (passed via stdin).
+Generate ML-KEM keys with:
 
-genpsk: Generate a preshared key.
+```bash
+./wireguard-w-rs --gen-ml512-keypair
+./wireguard-w-rs --gen-ml768-keypair
+```
 
-# Run 
+Both commands require a binary built with `--features pqc`.
 
-ExamplesStart the server (looks for wg0.conf by default):
+## 🚀 Usage
 
-./wireguard-w-rs
+```text
+wireguard-w-rs [OPTIONS] [CONFIG_FILE]
+```
 
-Start with specific config and logging:
+Common options:
 
-./wireguard-w-rs --log-level debug --log-to-file /var/log/wg.log /etc/wireguard/my_vpn.conf
+```text
+--threads <N>
+--packet-workers <N>
+--buffer-size <SIZE>
+--print-stats
+--log-ips
+--hot-reload
+--log-level <LEVEL>
+--log-to-file <PATH>
+-h, --help
+```
 
-# Generate Keys:
+WireGuard utility commands:
 
-Generate PKeypair
+```text
+genkey
+genpsk
+pubkey
+```
 
-./wireguard-w-rs genkey 
+Example:
 
+```bash
+./wireguard-w-rs /etc/wireguard/wg0.conf --threads 12 --packet-workers 8 --hot-reload --print-stats
+```
 
-# 📊 Monitoring
+With `--hot-reload`, peer-level edits are applied without restarting the interface. Peer additions, removals, endpoint changes, AllowedIPs, preshared keys, keepalive values, and peer ML-KEM keys are reloadable. On Linux, AllowedIPs changes also refresh kernel routes. Interface-level cryptographic or socket changes are rejected and require a restart.
 
-When running with --print-stats, the server generates a file named stats.interface_name.txt in the
+`InfiniteHandshakes = true` is the default. A peer with an endpoint keeps sending handshake initiations at the configured `RekeyTimeout` interval until a session succeeds. To use a finite retry cap, set `InfiniteHandshakes = false` together with a positive `MaxHandshakeAttempts`.
 
- working directory. This file updates every 5 seconds.Sample Output:interface: wg0
+## 📚 Library
 
-  public key: SERVER_PUBKEY
+Wireguard-W-RS is designed to be embedded as a library. Documentation lives under [`docs/library`](docs/library/README.md):
 
-  Listening Port: Server Listen Port
+- Rust library API
+- Python bindings
+- C ABI
 
-peer: PEER_PUBKEY
+The CLI should remain a frontend over the same protocol core rather than a separate implementation.
 
-  endpoint: 203.0.113.45:12345
+## 📊 Monitoring
 
-  allowed ips: 10.0.0.2/32
+With `--print-stats`, runtime peer statistics are written to the interface statistics file. Logging verbosity is controlled with `--log-level`.
 
-  latest handshake: 45 seconds ago (45s)
+## 🏗️ Architecture
 
-  transfer: 1.50 MB received, 12.30 MB sent
+- **Runtime:** smol
+- **Key exchange:** X25519 / NoiseIK
+- **Transport:** ChaCha20-Poly1305
+- **Hashing/KDF:** BLAKE2s-based WireGuard primitives
+- **Routing:** Patricia-tree based allowed-IP lookup
+- **Concurrency:** configurable async/crypto worker budget, bounded actor queues, bounded handshake admission, separate control/data crypto pools, dynamic per-peer parallel encryption, ordered outbound completion, and wakeable nearest-deadline peer timers
+- **PQC:** optional RustCrypto ML-KEM-512 / ML-KEM-768
 
-# 🏗️ Architecture 
+## Disclaimer
 
-Networking: Uses the TUN device interface via libc ioctls on Linux
+This project is an independent implementation and is not affiliated with the WireGuard project or the Amnezia project.
 
-Cryptography: Implements x25519-dalek for key exchange, chacha20poly1305 for encryption, and blake2 for hashing.
-
-Routing: Features an efficient N-Patricia Tree implementation for fast IP lookup.
-
-# Disclaimer
-
-This project is an independent implementation and is not affiliated with the official WireGuard 
-
-project. Main Idea is create light and efficient AWG server with possible compilation for OpenWRT routers.
-
-# Enjoy your secure connection. Keep your opsec tight and the DPI blind! ☕
-
-Wireguard is a registered trademark of Jason A. Donenfeld
-
-AmneziaWG is fork of wireguard, made by amnezia team
-
-https://github.com/amnezia-vpn/amneziawg-go
+WireGuard is a registered trademark of Jason A. Donenfeld. AmneziaWG is developed by the Amnezia project.
