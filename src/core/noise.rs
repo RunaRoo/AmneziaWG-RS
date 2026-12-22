@@ -1,17 +1,21 @@
 // WireGuard NoiseIK handshake and cookie primitives.
 
-use std::sync::atomic::{AtomicI64, AtomicU64};
-use std::time::{SystemTime, UNIX_EPOCH, Instant};
-use parking_lot::RwLock;
-use rand::rngs::OsRng;
-use rand::RngCore;
-use log::info;
 use bytes::Bytes;
+use parking_lot::RwLock;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use std::sync::atomic::{AtomicI64, AtomicU64};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::cryptography::*;
 use crate::core::message::*;
 use crate::core::peer::{KeyPair, ReplayFilter};
-use crate::core::utils::{LABEL_COOKIE, PROTOCOL_NAME, IDENTIFIER, constant_time_equals};
+use crate::core::utils::{IDENTIFIER, LABEL_COOKIE, PROTOCOL_NAME, constant_time_equals};
+
+/// Domain label for the ML-KEM ciphertext in the handshake hash (feature-independent
+/// so non-PQC builds keep identical code paths). Part of the wire protocol: changing
+/// it breaks PQC interoperability. Re-exported as `pqc::PQC_HASH_LABEL`.
+pub const PQC_LABEL: &[u8] = b"ML-KEM";
 
 #[derive(Clone)]
 pub struct HandshakeSecrets {
@@ -35,12 +39,24 @@ pub struct Noise {
 }
 
 impl Noise {
-    pub fn mix_pqc(secrets: &mut HandshakeSecrets, ciphertext: &[u8], shared_secret: &[u8]) {
-        secrets.hash = Bytes::from(hash(&[&secrets.hash[..], b"ML-KEM", ciphertext]));
-        secrets.chaining_key = Bytes::from(kdf1(&secrets.chaining_key, shared_secret));
+    /// Hybrid PQC: the ML-KEM shared secret enters the chaining key after the
+    /// timestamp, so final transport keys depend on X25519 and ML-KEM.
+    /// (The ciphertext itself is bound into the hash before the timestamp AEAD,
+    /// see `create_handshake_initiation`.)
+    pub fn mix_pqc_secret(chaining_key: &Bytes, shared_secret: &[u8]) -> Bytes {
+        kdf1(chaining_key, shared_secret)
     }
 
-    pub fn new(local_static_private: Key, remote_static_public: Key, preshared_key: Option<Key>) -> Self {
+    /// Hash update binding the ML-KEM ciphertext into the transcript.
+    pub fn mix_pqc_ciphertext(hash_state: &[u8], ciphertext: &[u8]) -> Bytes {
+        hash(&[hash_state, PQC_LABEL, ciphertext])
+    }
+
+    pub fn new(
+        local_static_private: Key,
+        remote_static_public: Key,
+        preshared_key: Option<Key>,
+    ) -> Self {
         let local_static_public = private_to_public_key(&local_static_private);
         let initial_chaining_key = hash(&[PROTOCOL_NAME]);
         let mut initial_hash = hash(&[&initial_chaining_key[..], IDENTIFIER]);
@@ -56,9 +72,14 @@ impl Noise {
         }
     }
 
-    // INITIATOR (CLIENT) LOGIC
-    // TODO: NEED MORE TESTING
-    pub fn create_handshake_initiation(&self, sender_index: u32) -> Option<(HandshakeInitiationMessage, HandshakeSecrets)> {
+    /// `pqc_ciphertext`: ML-KEM ciphertext (already encapsulated) that is
+    /// authenticated by the timestamp AEAD. The caller mixes the shared secret
+    /// with `mix_pqc_secret` and puts the framed ciphertext into `extension`.
+    pub fn create_handshake_initiation(
+        &self,
+        sender_index: u32,
+        pqc_ciphertext: Option<&[u8]>,
+    ) -> Option<(HandshakeInitiationMessage, HandshakeSecrets)> {
         let mut ck = self.initial_chaining_key.clone();
         let mut hs = self.initial_hash.clone();
 
@@ -70,12 +91,16 @@ impl Noise {
         let shared_secret1 = x25519(&ephemeral_private, &self.remote_static_public);
         let (ck_new, key1) = kdf2(&ck, &shared_secret1);
         ck = ck_new;
-        let encrypted_static = chacha20_poly1305_encrypt(&key1, 0, &self.local_static_public.0, &hs)?;
+        let encrypted_static =
+            chacha20_poly1305_encrypt(&key1, 0, &self.local_static_public.0, &hs)?;
         hs = hash(&[&hs[..], &encrypted_static]);
 
         let shared_secret2 = x25519(&self.local_static_private, &self.remote_static_public);
         let (ck_new, key2) = kdf2(&ck, &shared_secret2);
         ck = ck_new;
+        if let Some(ciphertext) = pqc_ciphertext {
+            hs = Self::mix_pqc_ciphertext(&hs, ciphertext);
+        }
         let timestamp = tai64n();
         let encrypted_timestamp = chacha20_poly1305_encrypt(&key2, 0, &timestamp, &hs)?;
         hs = hash(&[&hs[..], &encrypted_timestamp]);
@@ -104,7 +129,11 @@ impl Noise {
         Some((msg, secrets))
     }
 
-    pub fn consume_handshake_response(&self, secrets: &HandshakeSecrets, response: &HandshakeResponseMessage) -> Option<KeyPair> {
+    pub fn consume_handshake_response(
+        &self,
+        secrets: &HandshakeSecrets,
+        response: &HandshakeResponseMessage,
+    ) -> Option<KeyPair> {
         let mut ck = secrets.chaining_key.clone();
         let mut hs = secrets.hash.clone();
 
@@ -117,15 +146,23 @@ impl Noise {
         let shared_secret2 = x25519(&self.local_static_private, &response.unencrypted_ephemeral);
         ck = kdf1(&ck, &shared_secret2);
 
-        let psk_bytes = self.preshared_key.as_ref().map(|k| k.0.clone()).unwrap_or(Bytes::from(vec![0; 32]));
+        let psk_bytes = self
+            .preshared_key
+            .as_ref()
+            .map(|k| k.0.clone())
+            .unwrap_or(Bytes::from(vec![0; 32]));
         let (ck3, tau, k) = kdf3(&ck, &psk_bytes);
         ck = ck3;
         hs = hash(&[&hs[..], &tau.0]);
 
-        let _decrypted_nothing = chacha20_poly1305_decrypt(&k, 0, &response.encrypted_nothing, &hs)?;
+        let _decrypted_nothing =
+            chacha20_poly1305_decrypt(&k, 0, &response.encrypted_nothing, &hs)?;
 
         let (send_key_bytes, receive_key) = kdf2(&ck, &Bytes::new());
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
 
         Some(KeyPair {
             send_key: Key(send_key_bytes),
@@ -139,49 +176,10 @@ impl Noise {
         })
     }
 
-    // RESPONDER LOGIC
-    pub fn consume_handshake_initiation(&self, msg: &HandshakeInitiationMessage, local_index: u32) -> Option<HandshakeSecrets> {
-        let initial_chaining_key = hash(&[PROTOCOL_NAME]);
-        let mut initial_hash = hash(&[&initial_chaining_key[..], IDENTIFIER]);
-        initial_hash = hash(&[&initial_hash[..], &self.local_static_public.0]);
-
-        let mut ck = initial_chaining_key;
-        let mut hs = initial_hash;
-
-        hs = hash(&[&hs[..], &msg.unencrypted_ephemeral.0]);
-        ck = kdf1(&ck, &msg.unencrypted_ephemeral.0);
-
-        let shared_secret1 = x25519(&self.local_static_private, &msg.unencrypted_ephemeral);
-        let (ck1, key1) = kdf2(&ck, &shared_secret1);
-        ck = ck1;
-
-        let decrypted_static_bytes = chacha20_poly1305_decrypt(&key1, 0, &msg.encrypted_static, &hs)?;
-        let initiator_static = Key(Bytes::from(decrypted_static_bytes.to_vec()));
-        hs = hash(&[&hs[..], &msg.encrypted_static]);
-
-        if !constant_time_equals(&initiator_static.0, &self.remote_static_public.0) {
-            return None;
-        }
-
-        let shared_secret2 = x25519(&self.local_static_private, &initiator_static);
-        let (ck2, key2) = kdf2(&ck, &shared_secret2);
-        ck = ck2;
-
-        let _timestamp = chacha20_poly1305_decrypt(&key2, 0, &msg.encrypted_timestamp, &hs)?;
-        hs = hash(&[&hs[..], &msg.encrypted_timestamp]);
-
-        Some(HandshakeSecrets {
-            chaining_key: ck,
-            hash: hs,
-            ephemeral_private: Key(Bytes::new()),
-            remote_ephemeral: Some(msg.unencrypted_ephemeral.clone()),
-            remote_static: initiator_static,
-            local_index,
-            remote_index: msg.sender_index,
-        })
-    }
-
-    pub fn create_handshake_response(&self, secrets: &HandshakeSecrets) -> Option<(HandshakeResponseMessage, KeyPair)> {
+    pub fn create_handshake_response(
+        &self,
+        secrets: &HandshakeSecrets,
+    ) -> Option<(HandshakeResponseMessage, KeyPair)> {
         let mut ck = secrets.chaining_key.clone();
         let mut hs = secrets.hash.clone();
 
@@ -196,7 +194,11 @@ impl Noise {
         let shared_secret2 = x25519(&ephemeral_private, &secrets.remote_static);
         ck = kdf1(&ck, &shared_secret2);
 
-        let psk_bytes = self.preshared_key.as_ref().map(|k| k.0.clone()).unwrap_or(Bytes::from(vec![0; 32]));
+        let psk_bytes = self
+            .preshared_key
+            .as_ref()
+            .map(|k| k.0.clone())
+            .unwrap_or(Bytes::from(vec![0; 32]));
         let (ck3, tau, k) = kdf3(&ck, &psk_bytes);
         ck = ck3;
         hs = hash(&[&hs[..], &tau.0]);
@@ -215,7 +217,10 @@ impl Noise {
         };
 
         let (recv_key_bytes, send_key) = kdf2(&ck, &Bytes::new());
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
 
         let key_pair = KeyPair {
             send_key,
@@ -232,83 +237,261 @@ impl Noise {
     }
 }
 
-pub struct CookieGenerator {
-    local_static_public: Key,
-    mac1_key: RwLock<Bytes>,
-    mac2_key: RwLock<Bytes>,
-    last_key_rotation: RwLock<Instant>,
+const COOKIE_REFRESH: Duration = Duration::from_secs(120);
+
+struct CheckerSecret {
+    secret: [u8; 32],
+    set_at: Option<Instant>,
 }
 
-impl CookieGenerator {
+pub struct CookieChecker {
+    mac1_key: Bytes,
+    encryption_key: Key,
+    secret: RwLock<CheckerSecret>,
+}
+
+impl CookieChecker {
     pub fn new(local_static_public: Key) -> Self {
-        let mut mac1_key = vec![0u8; 32];
-        OsRng.fill_bytes(&mut mac1_key);
-        let mut mac2_key = vec![0u8; 32];
-        OsRng.fill_bytes(&mut mac2_key);
         Self {
-            local_static_public,
-            mac1_key: RwLock::new(Bytes::from(mac1_key)),
-            mac2_key: RwLock::new(Bytes::from(mac2_key)),
-            last_key_rotation: RwLock::new(Instant::now()),
+            mac1_key: hash(&[crate::core::utils::LABEL_MAC1, &local_static_public.0]),
+            encryption_key: Key(hash(&[LABEL_COOKIE, &local_static_public.0])),
+            secret: RwLock::new(CheckerSecret {
+                secret: [0; 32],
+                set_at: None,
+            }),
         }
     }
 
-    fn rotate_keys_if_needed(&self) {
-        let should_rotate = {
-            let last = self.last_key_rotation.read();
-            last.elapsed() > std::time::Duration::from_secs(120)
-        };
-
-        if should_rotate {
-            let mut mac1_guard = self.mac1_key.write();
-            let mut mac2_guard = self.mac2_key.write();
-            let mut last_guard = self.last_key_rotation.write();
-
-            if last_guard.elapsed() > std::time::Duration::from_secs(120) {
-                *mac2_guard = mac1_guard.clone();
-                let mut new_key = vec![0u8; 32];
-                OsRng.fill_bytes(&mut new_key);
-                *mac1_guard = Bytes::from(new_key);
-                *last_guard = Instant::now();
-                info!("Cookie MAC keys rotated.");
-            }
+    fn ensure_secret(&self) {
+        let expired = self
+            .secret
+            .read()
+            .set_at
+            .map_or(true, |t| t.elapsed() > COOKIE_REFRESH);
+        if !expired {
+            return;
+        }
+        let mut state = self.secret.write();
+        if state.set_at.map_or(true, |t| t.elapsed() > COOKIE_REFRESH) {
+            OsRng.fill_bytes(&mut state.secret);
+            state.set_at = Some(Instant::now());
         }
     }
 
-    pub fn create_cookie_reply(&self, initiation_message: &HandshakeInitiationMessage, sender_address: &[u8]) -> Option<CookieReplyMessage> {
-        self.rotate_keys_if_needed();
-        let mut nonce = vec![0u8; 24];
+    pub fn check_mac1_initiation(&self, msg: &HandshakeInitiationMessage) -> bool {
+        constant_time_equals(&msg.compute_mac1(&self.mac1_key), &msg.mac1)
+    }
+
+    pub fn check_mac1_response(&self, msg: &HandshakeResponseMessage) -> bool {
+        constant_time_equals(&msg.compute_mac1(&self.mac1_key), &msg.mac1)
+    }
+
+    pub fn check_mac2_initiation(&self, msg: &HandshakeInitiationMessage, source: &[u8]) -> bool {
+        let state = self.secret.read();
+        if state.set_at.map_or(true, |t| t.elapsed() > COOKIE_REFRESH) {
+            return false;
+        }
+        let cookie = mac(&state.secret, &[source]);
+        constant_time_equals(&msg.compute_mac2(&cookie), &msg.mac2)
+    }
+
+    pub fn check_mac2_response(&self, msg: &HandshakeResponseMessage, source: &[u8]) -> bool {
+        let state = self.secret.read();
+        if state.set_at.map_or(true, |t| t.elapsed() > COOKIE_REFRESH) {
+            return false;
+        }
+        let cookie = mac(&state.secret, &[source]);
+        constant_time_equals(&msg.compute_mac2(&cookie), &msg.mac2)
+    }
+
+    pub fn create_reply(
+        &self,
+        receiver_index: u32,
+        mac1: &[u8],
+        source: &[u8],
+    ) -> Option<CookieReplyMessage> {
+        self.ensure_secret();
+        let state = self.secret.read();
+        let cookie = mac(&state.secret, &[source]);
+        let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut nonce);
-
-        let mac1_guard = self.mac1_key.read();
-        let cookie = mac(&mac1_guard, &[sender_address]);
-
-        let cookie_key = Key(hash(&[LABEL_COOKIE, &self.local_static_public.0]));
-        let encrypted_cookie = xchacha20_poly1305_encrypt(&cookie_key, &nonce, &cookie, &initiation_message.mac1)?;
-
+        let encrypted_cookie =
+            xchacha20_poly1305_encrypt(&self.encryption_key, &nonce, &cookie, mac1)?;
         Some(CookieReplyMessage {
-            receiver_index: initiation_message.sender_index,
-            nonce: Bytes::from(nonce),
+            receiver_index,
+            nonce: Bytes::copy_from_slice(&nonce),
             encrypted_cookie,
             wire_header: 3,
         })
     }
+}
 
-    pub fn consume_cookie(&self, initiation_message: &HandshakeInitiationMessage, sender_address: &[u8]) -> bool {
-        self.rotate_keys_if_needed();
-        if initiation_message.mac2.iter().all(|&b| b == 0) {
+struct GeneratorState {
+    cookie: Option<Bytes>,
+    cookie_set: Option<Instant>,
+    last_mac1: Option<Bytes>,
+}
+
+pub struct CookieGenerator {
+    mac1_key: Bytes,
+    encryption_key: Key,
+    state: RwLock<GeneratorState>,
+}
+
+impl CookieGenerator {
+    pub fn new(remote_static_public: Key) -> Self {
+        Self {
+            mac1_key: hash(&[crate::core::utils::LABEL_MAC1, &remote_static_public.0]),
+            encryption_key: Key(hash(&[LABEL_COOKIE, &remote_static_public.0])),
+            state: RwLock::new(GeneratorState {
+                cookie: None,
+                cookie_set: None,
+                last_mac1: None,
+            }),
+        }
+    }
+
+    fn valid_cookie(state: &GeneratorState) -> Option<&Bytes> {
+        match (&state.cookie, state.cookie_set) {
+            (Some(cookie), Some(set)) if set.elapsed() <= COOKIE_REFRESH => Some(cookie),
+            _ => None,
+        }
+    }
+
+    pub fn add_macs_initiation(&self, msg: &mut HandshakeInitiationMessage) {
+        msg.mac1 = msg.compute_mac1(&self.mac1_key);
+        let mut state = self.state.write();
+        state.last_mac1 = Some(msg.mac1.clone());
+        msg.mac2 = Self::valid_cookie(&state)
+            .map(|cookie| msg.compute_mac2(cookie))
+            .unwrap_or_else(|| Bytes::copy_from_slice(&[0u8; 16]));
+    }
+
+    pub fn add_macs_response(&self, msg: &mut HandshakeResponseMessage) {
+        msg.mac1 = msg.compute_mac1(&self.mac1_key);
+        let mut state = self.state.write();
+        state.last_mac1 = Some(msg.mac1.clone());
+        msg.mac2 = Self::valid_cookie(&state)
+            .map(|cookie| msg.compute_mac2(cookie))
+            .unwrap_or_else(|| Bytes::copy_from_slice(&[0u8; 16]));
+    }
+
+    pub fn consume_reply(&self, msg: &CookieReplyMessage) -> bool {
+        let mut state = self.state.write();
+        let Some(last_mac1) = state.last_mac1.as_ref() else {
+            return false;
+        };
+        let Some(cookie) = xchacha20_poly1305_decrypt(
+            &self.encryption_key,
+            &msg.nonce,
+            &msg.encrypted_cookie,
+            last_mac1,
+        ) else {
+            return false;
+        };
+        if cookie.len() != 16 {
             return false;
         }
-        let mac1_guard = self.mac1_key.read();
-        let expected_cookie1 = mac(&mac1_guard, &[sender_address]);
-        let expected_mac2_from_cookie1 = mac(&expected_cookie1, &[&initiation_message.bytes_for_mac2()]);
-        if constant_time_equals(&initiation_message.mac2, &expected_mac2_from_cookie1) {
-            return true;
+        state.cookie = Some(cookie);
+        state.cookie_set = Some(Instant::now());
+        true
+    }
+}
+
+#[cfg(test)]
+mod pqc_binding_tests {
+    //! Transcript binding of the ML-KEM ciphertext, independent of the `pqc`
+    //! feature: the responder must only accept the exact ciphertext the
+    //! initiator authenticated, and both sides must derive identical keys.
+    use super::*;
+
+    struct Responder {
+        ck: Bytes,
+        hs: Bytes,
+        key2: Key,
+        enc_ts: Bytes,
+    }
+
+    /// Responder steps up to (but excluding) the timestamp AEAD.
+    fn responder_prefix(
+        responder_private: &Key,
+        initiator_public: &Key,
+        msg: &HandshakeInitiationMessage,
+    ) -> Responder {
+        let responder_public = private_to_public_key(responder_private);
+        let mut ck = hash(&[PROTOCOL_NAME]);
+        let mut hs = hash(&[&ck[..], IDENTIFIER]);
+        hs = hash(&[&hs[..], &responder_public.0]);
+        hs = hash(&[&hs[..], &msg.unencrypted_ephemeral.0]);
+        ck = kdf1(&ck, &msg.unencrypted_ephemeral.0);
+        let (ck1, key1) = kdf2(&ck, &x25519(responder_private, &msg.unencrypted_ephemeral));
+        let static_plain = chacha20_poly1305_decrypt(&key1, 0, &msg.encrypted_static, &hs)
+            .expect("static decrypts");
+        assert_eq!(&static_plain[..], &initiator_public.0[..]);
+        hs = hash(&[&hs[..], &msg.encrypted_static]);
+        let (ck2, key2) = kdf2(&ck1, &x25519(responder_private, initiator_public));
+        Responder {
+            ck: ck2,
+            hs,
+            key2,
+            enc_ts: msg.encrypted_timestamp.clone(),
         }
-        let mac2_guard = self.mac2_key.read();
-        let expected_cookie2 = mac(&mac2_guard, &[sender_address]);
-        let expected_mac2_from_cookie2 = mac(&expected_cookie2, &[&initiation_message.bytes_for_mac2()]);
-        constant_time_equals(&initiation_message.mac2, &expected_mac2_from_cookie2)
+    }
+
+    fn pair() -> (Key, Key, Noise) {
+        let (i_priv, i_pub) = generate_keypair();
+        let (r_priv, r_pub) = generate_keypair();
+        let initiator = Noise::new(i_priv, r_pub, None);
+        (r_priv, i_pub, initiator)
+    }
+
+    #[test]
+    fn ciphertext_is_authenticated_by_timestamp_aead() {
+        let (r_priv, i_pub, initiator) = pair();
+        let ct = vec![0x5Au8; 768];
+        let (msg, _) = initiator.create_handshake_initiation(7, Some(&ct)).unwrap();
+        let r = responder_prefix(&r_priv, &i_pub, &msg);
+
+        let good = Noise::mix_pqc_ciphertext(&r.hs, &ct);
+        assert!(chacha20_poly1305_decrypt(&r.key2, 0, &r.enc_ts, &good).is_some());
+
+        let mut tampered = ct.clone();
+        tampered[100] ^= 0x80;
+        let bad = Noise::mix_pqc_ciphertext(&r.hs, &tampered);
+        assert!(chacha20_poly1305_decrypt(&r.key2, 0, &r.enc_ts, &bad).is_none());
+
+        // Stripping the ciphertext (downgrade to classic) must fail as well.
+        assert!(chacha20_poly1305_decrypt(&r.key2, 0, &r.enc_ts, &r.hs).is_none());
+    }
+
+    #[test]
+    fn classic_initiation_does_not_verify_as_hybrid() {
+        let (r_priv, i_pub, initiator) = pair();
+        let (msg, _) = initiator.create_handshake_initiation(9, None).unwrap();
+        let r = responder_prefix(&r_priv, &i_pub, &msg);
+        assert!(chacha20_poly1305_decrypt(&r.key2, 0, &r.enc_ts, &r.hs).is_some());
+        let forged = Noise::mix_pqc_ciphertext(&r.hs, &[0u8; 768]);
+        assert!(chacha20_poly1305_decrypt(&r.key2, 0, &r.enc_ts, &forged).is_none());
+    }
+
+    #[test]
+    fn both_sides_derive_the_same_hybrid_chaining_key() {
+        let (r_priv, i_pub, initiator) = pair();
+        let ct = vec![1u8; 1088];
+        let shared = [0x42u8; 32];
+        let (msg, secrets) = initiator.create_handshake_initiation(3, Some(&ct)).unwrap();
+        let initiator_ck = Noise::mix_pqc_secret(&secrets.chaining_key, &shared);
+
+        let r = responder_prefix(&r_priv, &i_pub, &msg);
+        let hs = Noise::mix_pqc_ciphertext(&r.hs, &ct);
+        chacha20_poly1305_decrypt(&r.key2, 0, &r.enc_ts, &hs).unwrap();
+        let responder_ck = Noise::mix_pqc_secret(&r.ck, &shared);
+        assert_eq!(initiator_ck, responder_ck);
+        assert_eq!(secrets.hash, hash(&[&hs[..], &r.enc_ts]));
+
+        // A different KEM secret yields a different chaining key (hybrid).
+        assert_ne!(initiator_ck, Noise::mix_pqc_secret(&r.ck, &[0x43u8; 32]));
+        assert_ne!(initiator_ck, secrets.chaining_key);
     }
 }
 
@@ -320,7 +503,10 @@ pub struct HandshakeState {
 
 impl HandshakeState {
     pub fn new(initial_chaining: Bytes, initial_hash: Bytes) -> Self {
-        Self { chaining_key: initial_chaining, hash: initial_hash }
+        Self {
+            chaining_key: initial_chaining,
+            hash: initial_hash,
+        }
     }
     pub fn mix_hash(&mut self, data: &[u8]) {
         self.hash = hash(&[&self.hash[..], data]);

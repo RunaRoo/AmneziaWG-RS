@@ -1,200 +1,25 @@
-// C ABI and userspace proxy bridge.
-
-use std::ffi::CStr;
+use parking_lot::Mutex;
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
+use std::net::IpAddr;
 use std::os::raw::{c_char, c_int};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use std::collections::HashMap;
-use std::net::ToSocketAddrs;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::ptr;
+use std::sync::OnceLock;
 
-use smol::channel::{bounded, Receiver, Sender};
+use crate::core::cryptography::Key;
+use crate::library::{AwgLibrary, TcpEvent};
 
-use crate::config::{InterfaceConfig, PeerConfig};
-use crate::routing::Cidr;
-use crate::node::Node;
-use crate::device::TunDevice;
-use crate::ffi::common::ChannelTunDevice;
-
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::iface::{Interface, Config as SmolConfig, SocketSet, SocketHandle};
-use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer};
-use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, Ipv4Address};
-
-#[derive(serde::Deserialize)]
-struct InterfaceConfigJson {
-    private_key: String,
-    mtu: u32,
-    addresses: Vec<String>,
-    listen_port: Option<u16>,
-
-    #[serde(default)] awg_jc: u32,
-    #[serde(default)] awg_jmin: u32,
-    #[serde(default)] awg_jmax: u32,
-    #[serde(default)] awg_s1: u32,
-    #[serde(default)] awg_s2: u32,
-    #[serde(default)] awg_s3: u32,
-    #[serde(default)] awg_s4: u32,
-
-    awg_h1: Option<String>,
-    awg_h2: Option<String>,
-    awg_h3: Option<String>,
-    awg_h4: Option<String>,
-
-    awg_i1: Option<String>,
-    awg_i2: Option<String>,
-    awg_i3: Option<String>,
-    awg_i4: Option<String>,
-    awg_i5: Option<String>,
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
 }
-
-impl TryInto<InterfaceConfig> for InterfaceConfigJson {
-    type Error = String;
-    fn try_into(self) -> Result<InterfaceConfig, Self::Error> {
-        Ok(InterfaceConfig {
-            private_key: self.private_key,
-            mtu: self.mtu,
-            listen_port: self.listen_port,
-            addresses: self.addresses.iter().map(|s| Cidr::from_string(s)).collect(),
-            dns_servers: vec![],
-            post_up: vec![],
-            post_down: vec![],
-            awg_jc: self.awg_jc,
-            awg_jmin: self.awg_jmin,
-            awg_jmax: self.awg_jmax,
-            awg_s1: self.awg_s1,
-            awg_s2: self.awg_s2,
-            awg_s3: self.awg_s3,
-            awg_s4: self.awg_s4,
-            awg_h1: self.awg_h1.unwrap_or_else(|| "1-1".to_string()),
-            awg_h2: self.awg_h2.unwrap_or_else(|| "2-2".to_string()),
-            awg_h3: self.awg_h3.unwrap_or_else(|| "3-3".to_string()),
-            awg_h4: self.awg_h4.unwrap_or_else(|| "4-4".to_string()),
-            awg_i1: self.awg_i1.unwrap_or_default(),
-            awg_i2: self.awg_i2.unwrap_or_default(),
-            awg_i3: self.awg_i3.unwrap_or_default(),
-            awg_i4: self.awg_i4.unwrap_or_default(),
-            awg_i5: self.awg_i5.unwrap_or_default(),
-            header_protection_key: None,
-            content_padding_addition: "0".to_string(),
-            rekey_after_time: "120".to_string(),
-            rekey_timeout: "5".to_string(),
-            reject_after_time: "180".to_string(),
-            keepalive_timeout: "10".to_string(),
-            max_handshake_attempts: "0".to_string(),
-            infinite_handshakes: true,
-            random_trailers: false,
-            disable_cookies: false,
-            mlkem512_private_key: None,
-            mlkem768_private_key: None,
-        })
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct PeerConfigJson {
-    public_key: String,
-    preshared_key: Option<String>,
-    endpoint: Option<String>,
-    allowed_ips: Vec<String>,
-}
-
-impl TryInto<PeerConfig> for PeerConfigJson {
-    type Error = String;
-    fn try_into(self) -> Result<PeerConfig, Self::Error> {
-        let endpoint = if let Some(ep) = &self.endpoint {
-            Some(ep.parse().map_err(|_| "Invalid endpoint SocketAddr".to_string())?)
-        } else { None };
-
-        Ok(PeerConfig {
-            public_key: self.public_key,
-            preshared_key: self.preshared_key,
-            endpoint,
-            allowed_ips: self.allowed_ips.iter().map(|s| Cidr::from_string(s)).collect(),
-            persistent_keepalive: None,
-            persistent_keepalive_range: None,
-            mlkem512_public_key: None,
-            mlkem768_public_key: None,
-        })
-    }
-}
-
-struct SmolChannelDevice {
-    rx: Receiver<Vec<u8>>,
-    tx: Sender<Vec<u8>>,
-    mtu: usize,
-}
-
-impl Device for SmolChannelDevice {
-    type RxToken<'a> = SmolRxToken where Self: 'a;
-    type TxToken<'a> = SmolTxToken where Self: 'a;
-
-    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        match self.rx.try_recv() {
-            Ok(packet) => Some((SmolRxToken(packet), SmolTxToken { tx: self.tx.clone() })),
-            Err(_) => None,
-        }
-    }
-
-    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(SmolTxToken { tx: self.tx.clone() })
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.max_transmission_unit = self.mtu;
-        caps.medium = Medium::Ip;
-        caps
-    }
-}
-
-struct SmolRxToken(Vec<u8>);
-impl RxToken for SmolRxToken {
-    fn consume<R, F>(self, f: F) -> R where F: FnOnce(&[u8]) -> R { f(&self.0) }
-}
-
-struct SmolTxToken { tx: Sender<Vec<u8>> }
-impl TxToken for SmolTxToken {
-    fn consume<R, F>(self, len: usize, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
-        let mut buffer = vec![0; len];
-        let result = f(&mut buffer);
-        let _ = self.tx.try_send(buffer);
-        result
-    }
-}
-
-// =========================================================================
-// TCP API
-// =========================================================================
-#[derive(Debug)]
-enum TcpCommand {
-    Connect { conn_id: u32, host: String, port: u16 },
-    Send { conn_id: u32, data: Vec<u8> },
-    Close { conn_id: u32 },
-}
-
-#[derive(Debug)]
-enum TcpEvent {
-    Connected(u32),
-    Data(u32, Vec<u8>),
-    Closed(u32),
-    Error(u32, String),
-}
-
-static NEXT_CONN_ID: AtomicU32 = AtomicU32::new(1);
 
 pub struct AwgProxyContext {
-    pub app_to_lib_tx: Sender<Vec<u8>>,
-    pub lib_to_app_rx: Receiver<Vec<u8>>,
-    tcp_command_tx: Sender<TcpCommand>,
-    tcp_event_rx: Receiver<TcpEvent>,
-    node: Arc<Node<ChannelTunDevice>>,
+    library: AwgLibrary,
+    pending_event: Mutex<Option<TcpEvent>>,
+    event_lock: Mutex<()>,
+    pending_ip: Mutex<Option<Vec<u8>>>,
 }
 
-// =========================================================================
-// STATS (for "Connected" status in C#)
-// =========================================================================
 #[repr(C)]
 pub struct AwgStats {
     pub rx_bytes: u64,
@@ -202,244 +27,701 @@ pub struct AwgStats {
     pub last_handshake: i64,
 }
 
-//#[unsafe(no_mangle)]
-// extern "C" fn awg_get_stats(_ctx: *mut crate::AwgContext, _pubkey_b64: *const c_char, out: *mut AwgStats) -> c_int {
-//    if out.is_null() { return -1; }
-//unsafe {
-//        (*out).rx_bytes = 0;
-//        (*out).tx_bytes = 0;
-//        (*out).last_handshake = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 5; // simulate handshake
-//    }
-//    0
-//}
-
-// =========================================================================
-// PROXY INIT (full smoltcp TCP stack)
-// =========================================================================
-#[unsafe(no_mangle)]
-pub extern "C" fn awg_proxy_init(iface_json_ptr: *const c_char, peers_json_ptr: *const c_char) -> *mut AwgProxyContext {
-    if iface_json_ptr.is_null() || peers_json_ptr.is_null() { return std::ptr::null_mut(); }
-
-    let iface_json = unsafe { CStr::from_ptr(iface_json_ptr) }.to_string_lossy().into_owned();
-    let peers_json = unsafe { CStr::from_ptr(peers_json_ptr) }.to_string_lossy().into_owned();
-
-    let json_iface: InterfaceConfigJson = match serde_json::from_str(&iface_json) { Ok(c) => c, Err(_) => return std::ptr::null_mut() };
-    let json_peers: Vec<PeerConfigJson> = match serde_json::from_str(&peers_json) { Ok(c) => c, Err(_) => return std::ptr::null_mut() };
-
-    let iface_config: InterfaceConfig = match json_iface.try_into() { Ok(c) => c, Err(_) => return std::ptr::null_mut() };
-    let peer_configs: Vec<PeerConfig> = match json_peers.into_iter().map(|p| p.try_into()).collect() { Ok(c) => c, Err(_) => return std::ptr::null_mut() };
-
-    let (app_to_lib_tx, app_to_lib_rx) = bounded::<Vec<u8>>(8192);
-    let (lib_to_app_tx, lib_to_app_rx) = bounded::<Vec<u8>>(8192);
-    let (tcp_command_tx, tcp_command_rx) = bounded::<TcpCommand>(1024);
-    let (tcp_event_tx, tcp_event_rx) = bounded::<TcpEvent>(4096);
-
-    // Thread clones (exactly as you added)
-    let thread_app_to_lib_tx = app_to_lib_tx.clone();
-    let thread_lib_to_app_rx = lib_to_app_rx.clone();
-
-    let mtu = iface_config.mtu as usize;
-    let local_ip_str = iface_config.addresses.first()
-        .map(|c| c.address.to_string())
-        .unwrap_or_else(|| "10.0.0.2".to_string());
-
-    let local_ip = local_ip_str.parse::<std::net::IpAddr>()
-        .map(|ip| match ip {
-            std::net::IpAddr::V4(v4) => IpAddress::from(v4),
-            std::net::IpAddr::V6(v6) => IpAddress::from(v6),
-        })
-        .unwrap_or(IpAddress::v4(10, 0, 0, 2));
-
-    let bridge_device = Arc::new(ChannelTunDevice {
-        name: "awg-userspace".to_string(),
-        mtu: mtu as u32,
-        app_to_lib_rx,
-        lib_to_app_tx,
-    });
-
-    let node = smol::block_on(async {
-        Node::new(
-            iface_config,
-            peer_configs,
-            bridge_device,
-            false,
-            false,
-            4,
-            32 * 1024 * 1024,
-        ).await
-    });
-    let node_for_thread = node.clone();
-
-    std::thread::spawn(move || {
-        smol::block_on(async move {
-            smol::spawn(node_for_thread.start()).detach();
-
-            let mut device = SmolChannelDevice { rx: thread_lib_to_app_rx, tx: thread_app_to_lib_tx, mtu };
-
-            let mut config = SmolConfig::new(smoltcp::wire::HardwareAddress::Ip);
-            config.random_seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
-
-            let mut iface = Interface::new(config, &mut device, SmolInstant::now());
-            iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::new(local_ip, 32)); });
-
-            // FIXED GATEWAY (this was your compilation error)
-            let gateway = match local_ip {
-                IpAddress::Ipv4(ip) => {
-                    let octets = ip.octets();
-                    Ipv4Address::new(octets[0], octets[1], octets[2], 1)
-                }
-                _ => Ipv4Address::new(10, 0, 0, 1),
-            };
-            let _ = iface.routes_mut().add_default_ipv4_route(gateway);
-
-            let mut sockets = SocketSet::new(vec![]);
-            let mut conn_map: HashMap<u32, SocketHandle> = HashMap::new();
-            let mut status_map: HashMap<u32, bool> = HashMap::new();
-
-            loop {
-                let now = SmolInstant::now();
-                iface.poll(now, &mut device, &mut sockets);
-
-                // Process commands
-                while let Ok(cmd) = tcp_command_rx.try_recv() {
-                    match cmd {
-                        TcpCommand::Connect { conn_id, host, port } => { /* same as before */
-                            if let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() {
-                                if let Some(sa) = addrs.next() {
-                                    let remote_ip = match sa.ip() {
-                                        std::net::IpAddr::V4(v4) => IpAddress::from(v4),
-                                        std::net::IpAddr::V6(v6) => IpAddress::from(v6),
-                                    };
-                                    let remote = IpEndpoint::new(remote_ip, sa.port());
-                                    let local = IpEndpoint::new(local_ip, 49152 + (conn_id % 16383) as u16);
-
-                                    let mut tcp = TcpSocket::new(SocketBuffer::new(vec![0u8; 65536]), SocketBuffer::new(vec![0u8; 65536]));
-                                    if tcp.connect(&mut iface.context(), remote, local).is_ok() {
-                                        let handle = sockets.add(tcp);
-                                        conn_map.insert(conn_id, handle);
-                                        status_map.insert(conn_id, false);
-                                    }
-                                }
-                            }
-                        }
-                        TcpCommand::Send { conn_id, data } => {
-                            if let Some(&h) = conn_map.get(&conn_id) {
-                                let tcp = sockets.get_mut::<TcpSocket>(h);
-                                let _ = tcp.send_slice(&data);
-                            }
-                        }
-                        TcpCommand::Close { conn_id } => {
-                            if let Some(h) = conn_map.remove(&conn_id) {
-                                let tcp = sockets.get_mut::<TcpSocket>(h);
-                                tcp.close();
-                                status_map.remove(&conn_id);
-                            }
-                        }
-                    }
-                }
-
-                // Poll sockets (safe version)
-                let ids: Vec<u32> = conn_map.keys().cloned().collect();
-                for id in ids {
-                    if let Some(&h) = conn_map.get(&id) {
-                        let tcp = sockets.get_mut::<TcpSocket>(h);
-
-                        if tcp.state() == smoltcp::socket::tcp::State::Established {
-                            if let Some(false) = status_map.get(&id) {
-                                let _ = tcp_event_tx.try_send(TcpEvent::Connected(id));
-                                status_map.insert(id, true);
-                            }
-                        }
-
-                        if tcp.can_recv() {
-                            let mut buf = vec![0u8; 32768];
-                            if let Ok(n) = tcp.recv_slice(&mut buf) {
-                                if n > 0 {
-                                    buf.truncate(n);
-                                    let _ = tcp_event_tx.try_send(TcpEvent::Data(id, buf));
-                                }
-                            }
-                        }
-
-                        if tcp.state() == smoltcp::socket::tcp::State::Closed {
-                            let _ = tcp_event_tx.try_send(TcpEvent::Closed(id));
-                            conn_map.remove(&id);
-                            status_map.remove(&id);
-                        }
-                    }
-                }
-
-                smol::Timer::after(std::time::Duration::from_millis(1)).await;
-            }
-        });
-    });
-
-    let ctx = AwgProxyContext { app_to_lib_tx, lib_to_app_rx, tcp_command_tx, tcp_event_rx, node };
-    Box::into_raw(Box::new(ctx))
-}
-
-// Proxy TCP API (C-friendly)
-#[unsafe(no_mangle)]
-pub extern "C" fn awg_proxy_tcp_connect(ctx: *mut AwgProxyContext, host: *const c_char, port: u16) -> u32 {
-    if ctx.is_null() { return 0; }
-    let context = unsafe { &*ctx };
-    let host_str = unsafe { CStr::from_ptr(host) }.to_string_lossy().into_owned();
-    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let _ = context.tcp_command_tx.try_send(TcpCommand::Connect { conn_id, host: host_str, port });
-    conn_id
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn awg_proxy_tcp_send(ctx: *mut AwgProxyContext, conn_id: u32, data: *const u8, len: usize) -> c_int {
-    if ctx.is_null() { return -1; }
-    let context = unsafe { &*ctx };
-    let slice = unsafe { std::slice::from_raw_parts(data, len) };
-    let _ = context.tcp_command_tx.try_send(TcpCommand::Send { conn_id, data: slice.to_vec() });
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn awg_proxy_tcp_close(ctx: *mut AwgProxyContext, conn_id: u32) -> c_int {
-    if ctx.is_null() { return -1; }
-    let context = unsafe { &*ctx };
-    let _ = context.tcp_command_tx.try_send(TcpCommand::Close { conn_id });
-    0
-}
-
 #[repr(C)]
 pub struct TcpEventC {
-    pub event_type: c_int, // 0=connected, 1=data, 2=closed, 3=error
+    pub event_type: c_int,
     pub conn_id: u32,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn awg_proxy_poll_event(ctx: *mut AwgProxyContext, event_out: *mut TcpEventC, buf: *mut u8, max_len: usize) -> c_int {
-    if ctx.is_null() || event_out.is_null() { return -1; }
-    let context = unsafe { &*ctx };
+#[repr(C)]
+pub struct TcpEventV2C {
+    pub event_type: c_int,
+    pub conn_id: u32,
+    pub data_len: usize,
+}
 
-    match context.tcp_event_rx.try_recv() {
-        Ok(TcpEvent::Connected(id)) => { unsafe { (*event_out).event_type = 0; (*event_out).conn_id = id; } 0 }
-        Ok(TcpEvent::Data(id, data)) => {
-            let len = std::cmp::min(data.len(), max_len);
-            unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), buf, len);
-                (*event_out).event_type = 1;
-                (*event_out).conn_id = id;
-            }
-            len as c_int
+fn set_error(message: impl AsRef<str>) {
+    let clean = message.as_ref().replace('\0', " ");
+    LAST_ERROR.with(|slot| {
+        if let Ok(value) = CString::new(clean) {
+            *slot.borrow_mut() = value;
         }
-        Ok(TcpEvent::Closed(id)) => { unsafe { (*event_out).event_type = 2; (*event_out).conn_id = id; } 0 }
-        Ok(TcpEvent::Error(id, _)) => { unsafe { (*event_out).event_type = 3; (*event_out).conn_id = id; } 0 }
-        Err(_) => 1, // no event
+    });
+}
+
+fn ctx<'a>(ptr: *mut AwgProxyContext) -> Result<&'a AwgProxyContext, c_int> {
+    if ptr.is_null() {
+        set_error("null context");
+        Err(-1)
+    } else {
+        Ok(unsafe { &*ptr })
+    }
+}
+
+/// Panics must never unwind into C callers: report them via awg_last_error
+/// and return the function's documented failure value instead.
+fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(_) => {
+            set_error("internal panic in nblib_awg (C API)");
+            fallback
+        }
+    }
+}
+
+fn cstr(ptr: *const c_char, name: &str) -> Result<String, c_int> {
+    if ptr.is_null() {
+        set_error(format!("null {name}"));
+        return Err(-1);
+    }
+    Ok(unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_init(
+    iface_json: *const c_char,
+    peers_json: *const c_char,
+) -> *mut AwgProxyContext {
+    ffi_guard(ptr::null_mut(), || {
+        let iface = match cstr(iface_json, "interface JSON") {
+            Ok(v) => v,
+            Err(_) => return ptr::null_mut(),
+        };
+        let peers = match cstr(peers_json, "peers JSON") {
+            Ok(v) => v,
+            Err(_) => return ptr::null_mut(),
+        };
+        match AwgLibrary::from_json(&iface, &peers) {
+            Ok(library) => Box::into_raw(Box::new(AwgProxyContext {
+                library,
+                pending_event: Mutex::new(None),
+                event_lock: Mutex::new(()),
+                pending_ip: Mutex::new(None),
+            })),
+            Err(e) => {
+                set_error(e);
+                ptr::null_mut()
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_free(context: *mut AwgProxyContext) {
+    ffi_guard((), || {
+        if context.is_null() {
+            return;
+        }
+        let boxed = unsafe { Box::from_raw(context) };
+        boxed.library.shutdown();
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_send_ip_packet(
+    context: *mut AwgProxyContext,
+    data: *const u8,
+    len: usize,
+) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if len > 0 && data.is_null() {
+            set_error("null packet buffer");
+            return -1;
+        }
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        match context.library.send_ip_packet(slice) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_receive_ip_packet(
+    context: *mut AwgProxyContext,
+    buffer: *mut u8,
+    max_len: usize,
+    required_out: *mut usize,
+) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut pending = context.pending_ip.lock();
+        if pending.is_none() {
+            *pending = context.library.receive_ip_packet();
+        }
+        let Some(packet) = pending.as_ref() else {
+            if !required_out.is_null() {
+                unsafe {
+                    *required_out = 0;
+                }
+            }
+            return 0;
+        };
+        if !required_out.is_null() {
+            unsafe {
+                *required_out = packet.len();
+            }
+        }
+        if packet.len() > max_len || (packet.len() > 0 && buffer.is_null()) {
+            return -2;
+        }
+        if !packet.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(packet.as_ptr(), buffer, packet.len());
+            }
+        }
+        *pending = None;
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_tcp_connect(
+    context: *mut AwgProxyContext,
+    host: *const c_char,
+    port: u16,
+) -> u32 {
+    ffi_guard(0, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(_) => return 0,
+        };
+        let host = match cstr(host, "host") {
+            Ok(v) => v,
+            Err(_) => return 0,
+        };
+        match context.library.tcp_connect(&host, port) {
+            Ok(id) => id,
+            Err(e) => {
+                set_error(e.to_string());
+                0
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_tcp_send(
+    context: *mut AwgProxyContext,
+    conn_id: u32,
+    data: *const u8,
+    len: usize,
+) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if len > 0 && data.is_null() {
+            set_error("null TCP buffer");
+            return -1;
+        }
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        match context.library.tcp_send(conn_id, slice) {
+            Ok(n) if n <= c_int::MAX as usize => n as c_int,
+            Ok(_) => {
+                set_error("TCP write length exceeds C int");
+                -1
+            }
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_tcp_close(context: *mut AwgProxyContext, conn_id: u32) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        match context.library.tcp_close(conn_id) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+fn take_event(context: &AwgProxyContext) -> Option<TcpEvent> {
+    context
+        .pending_event
+        .lock()
+        .take()
+        .or_else(|| context.library.poll_tcp_event())
+}
+
+fn poll_event_v2_impl(
+    context: &AwgProxyContext,
+    event_out: *mut TcpEventV2C,
+    buffer: *mut u8,
+    max_len: usize,
+) -> c_int {
+    if event_out.is_null() {
+        set_error("null event output");
+        return -1;
+    }
+    let Some(event) = take_event(context) else {
+        return 0;
+    };
+    match event {
+        TcpEvent::Connected(id) => {
+            unsafe {
+                *event_out = TcpEventV2C {
+                    event_type: 0,
+                    conn_id: id,
+                    data_len: 0,
+                };
+            }
+            1
+        }
+        TcpEvent::Closed(id) => {
+            unsafe {
+                *event_out = TcpEventV2C {
+                    event_type: 2,
+                    conn_id: id,
+                    data_len: 0,
+                };
+            }
+            1
+        }
+        TcpEvent::Error(id, message) => {
+            set_error(message);
+            unsafe {
+                *event_out = TcpEventV2C {
+                    event_type: 3,
+                    conn_id: id,
+                    data_len: 0,
+                };
+            }
+            1
+        }
+        TcpEvent::Data(id, data) => {
+            if max_len == 0 || buffer.is_null() {
+                *context.pending_event.lock() = Some(TcpEvent::Data(id, data));
+                set_error("data event requires a non-empty output buffer");
+                return -2;
+            }
+            let copied = data.len().min(max_len);
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), buffer, copied);
+            }
+            if copied < data.len() {
+                *context.pending_event.lock() = Some(TcpEvent::Data(id, data[copied..].to_vec()));
+            }
+            unsafe {
+                *event_out = TcpEventV2C {
+                    event_type: 1,
+                    conn_id: id,
+                    data_len: copied,
+                };
+            }
+            1
+        }
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn awg_proxy_free(ctx: *mut AwgProxyContext) {
-    if !ctx.is_null() { unsafe { let _ = Box::from_raw(ctx); } }
+pub extern "C" fn awg_proxy_poll_event_v2(
+    context: *mut AwgProxyContext,
+    event_out: *mut TcpEventV2C,
+    buffer: *mut u8,
+    max_len: usize,
+) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let _guard = context.event_lock.lock();
+        poll_event_v2_impl(context, event_out, buffer, max_len)
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn awg_proxy_start_socks5(_ctx: *mut AwgProxyContext, _port: u16) -> c_int {
-    0 // stub – implement full SOCKS5 in C# using the TCP API above (easiest)
+pub extern "C" fn awg_proxy_poll_event(
+    context: *mut AwgProxyContext,
+    event_out: *mut TcpEventC,
+    buffer: *mut u8,
+    max_len: usize,
+) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if event_out.is_null() {
+            set_error("null event output");
+            return -1;
+        }
+        let _guard = context.event_lock.lock();
+        let Some(event) = take_event(context) else {
+            return 1;
+        };
+        match event {
+            TcpEvent::Connected(id) => {
+                unsafe {
+                    *event_out = TcpEventC {
+                        event_type: 0,
+                        conn_id: id,
+                    };
+                }
+                0
+            }
+            TcpEvent::Closed(id) => {
+                unsafe {
+                    *event_out = TcpEventC {
+                        event_type: 2,
+                        conn_id: id,
+                    };
+                }
+                0
+            }
+            TcpEvent::Error(id, message) => {
+                set_error(message);
+                unsafe {
+                    *event_out = TcpEventC {
+                        event_type: 3,
+                        conn_id: id,
+                    };
+                }
+                0
+            }
+            TcpEvent::Data(id, data) => {
+                if max_len == 0 || buffer.is_null() {
+                    *context.pending_event.lock() = Some(TcpEvent::Data(id, data));
+                    set_error("data event requires a non-empty output buffer");
+                    return -2;
+                }
+                let copied = data.len().min(max_len);
+                unsafe {
+                    ptr::copy_nonoverlapping(data.as_ptr(), buffer, copied);
+                    *event_out = TcpEventC {
+                        event_type: 1,
+                        conn_id: id,
+                    };
+                }
+                if copied < data.len() {
+                    *context.pending_event.lock() =
+                        Some(TcpEvent::Data(id, data[copied..].to_vec()));
+                }
+                copied.min(c_int::MAX as usize) as c_int
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_start_socks5(context: *mut AwgProxyContext, port: u16) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        match context.library.start_socks5(&format!("127.0.0.1:{port}")) {
+            Ok(addr) => addr.port() as c_int,
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_start_socks5_at(
+    context: *mut AwgProxyContext,
+    bind: *const c_char,
+) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let bind = match cstr(bind, "SOCKS bind address") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        match context.library.start_socks5(&bind) {
+            Ok(addr) => addr.port() as c_int,
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_get_stats(
+    context: *mut AwgProxyContext,
+    public_key: *const c_char,
+    out: *mut AwgStats,
+) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if out.is_null() {
+            set_error("null stats output");
+            return -1;
+        }
+        let key = match cstr(public_key, "peer public key") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let key = match Key::try_from_base64(&key) {
+            Ok(v) => v,
+            Err(e) => {
+                set_error(e);
+                return -1;
+            }
+        };
+        let Some(peer) = context.library.node().peers_by_public_key.get(&key) else {
+            return 0;
+        };
+        unsafe {
+            (*out).rx_bytes = peer.rx_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            (*out).tx_bytes = peer.tx_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            (*out).last_handshake = peer
+                .last_handshake_time
+                .load(std::sync::atomic::Ordering::Relaxed);
+        }
+        1
+    })
+}
+
+/// Static UTF-8 JSON capability string, owned by the library for process lifetime.
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_binding_info() -> *const c_char {
+    ffi_guard(ptr::null(), || {
+        static INFO: OnceLock<CString> = OnceLock::new();
+        INFO.get_or_init(|| {
+            CString::new(super::common::binding_info()).expect("JSON contains no NUL")
+        })
+        .as_ptr()
+    })
+}
+
+/// 1: installed, 0: a logger was already installed, -1: invalid arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_init_logging(level: *const c_char, color: c_int) -> c_int {
+    ffi_guard(-1, || {
+        let level = match cstr(level, "log level") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if color != 0 && color != 1 {
+            set_error("color must be 0 or 1");
+            return -1;
+        }
+        super::common::init_logging(&level, color != 0) as c_int
+    })
+}
+
+/// Numeric-only connect; never calls the operating-system DNS resolver.
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_tcp_connect_ip(
+    context: *mut AwgProxyContext,
+    ip: *const c_char,
+    port: u16,
+) -> u32 {
+    ffi_guard(0, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(_) => return 0,
+        };
+        let ip = match cstr(ip, "IP address") {
+            Ok(v) => v,
+            Err(_) => return 0,
+        };
+        let ip: IpAddr = match ip.parse() {
+            Ok(v) => v,
+            Err(_) => {
+                set_error("invalid numeric IP address");
+                return 0;
+            }
+        };
+        match context.library.tcp_connect_ip(ip, port) {
+            Ok(id) => id,
+            Err(e) => {
+                set_error(e.to_string());
+                0
+            }
+        }
+    })
+}
+
+/// Same return codes, event layout and partial-data behavior as poll_event_v2.
+/// Events are serialized across legacy poll, v2 poll and timed wait calls.
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_wait_event_v2(
+    context: *mut AwgProxyContext,
+    event_out: *mut TcpEventV2C,
+    buffer: *mut u8,
+    max_len: usize,
+    timeout_ms: u32,
+) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if event_out.is_null() {
+            set_error("null event output");
+            return -1;
+        }
+        let _guard = context.event_lock.lock();
+        let needs_event = context.pending_event.lock().is_none();
+        if needs_event {
+            match context.library.wait_tcp_event(timeout_ms as u64) {
+                Ok(event) => *context.pending_event.lock() = event,
+                Err(e) => {
+                    set_error(e.to_string());
+                    return -1;
+                }
+            }
+        }
+        poll_event_v2_impl(context, event_out, buffer, max_len)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_raw_rx_dropped(context: *mut AwgProxyContext, out: *mut u64) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if out.is_null() {
+            set_error("null dropped-packet output");
+            return -1;
+        }
+        unsafe {
+            *out = context.library.stats().raw_rx_dropped;
+        }
+        1
+    })
+}
+
+/// Idempotent stop without freeing the context. Free remains required afterwards.
+#[unsafe(no_mangle)]
+pub extern "C" fn awg_proxy_shutdown(context: *mut AwgProxyContext) -> c_int {
+    ffi_guard(-1, || {
+        let context = match ctx(context) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        context.library.shutdown();
+        0
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn context() -> AwgProxyContext {
+        AwgProxyContext {
+            library: AwgLibrary::from_json(r#"{"private_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","addresses":["10.88.0.1/32"]}"#, "[]").unwrap(),
+            pending_event: Mutex::new(None), event_lock: Mutex::new(()), pending_ip: Mutex::new(None),
+        }
+    }
+    #[test]
+    fn partial_events_survive_switching_v2_and_legacy_consumers() {
+        let mut c = context();
+        *c.pending_event.lock() = Some(TcpEvent::Data(42, vec![1, 2, 3, 4, 5]));
+        let mut event = TcpEventV2C {
+            event_type: -1,
+            conn_id: 0,
+            data_len: 0,
+        };
+        let mut first = [0u8; 2];
+        assert_eq!(
+            awg_proxy_poll_event_v2(&mut c, &mut event, first.as_mut_ptr(), first.len()),
+            1
+        );
+        assert_eq!(
+            (event.event_type, event.conn_id, event.data_len),
+            (1, 42, 2)
+        );
+        let mut legacy = TcpEventC {
+            event_type: -1,
+            conn_id: 0,
+        };
+        let mut rest = [0u8; 3];
+        assert_eq!(
+            awg_proxy_poll_event(&mut c, &mut legacy, rest.as_mut_ptr(), rest.len()),
+            3
+        );
+        assert_eq!((legacy.event_type, legacy.conn_id), (1, 42));
+        assert_eq!(
+            [first.as_slice(), rest.as_slice()].concat(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            awg_proxy_poll_event(&mut c, &mut legacy, rest.as_mut_ptr(), rest.len()),
+            1
+        );
+        assert_eq!(
+            awg_proxy_poll_event_v2(&mut c, &mut event, rest.as_mut_ptr(), rest.len()),
+            0
+        );
+    }
+    #[test]
+    fn invalid_outputs_do_not_lose_pending_data() {
+        let mut c = context();
+        *c.pending_event.lock() = Some(TcpEvent::Data(9, vec![10, 11]));
+        assert_eq!(
+            awg_proxy_wait_event_v2(&mut c, ptr::null_mut(), ptr::null_mut(), 0, 0),
+            -1
+        );
+        let mut event = TcpEventV2C {
+            event_type: -1,
+            conn_id: 0,
+            data_len: 0,
+        };
+        assert_eq!(
+            awg_proxy_wait_event_v2(&mut c, &mut event, ptr::null_mut(), 0, 0),
+            -2
+        );
+        let mut data = [0u8; 2];
+        assert_eq!(
+            awg_proxy_wait_event_v2(&mut c, &mut event, data.as_mut_ptr(), data.len(), 0),
+            1
+        );
+        assert_eq!(data, [10, 11]);
+        assert_eq!(event.data_len, 2);
+    }
 }

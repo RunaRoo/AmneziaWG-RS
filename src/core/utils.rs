@@ -32,7 +32,10 @@ pub fn constant_time_equals(a: &Bytes, b: &Bytes) -> bool {
     if a.len() != b.len() {
         false
     } else {
-        a.iter().zip(b.iter()).fold(0u8, |acc, (&x, &y)| acc | (x ^ y)) == 0
+        a.iter()
+            .zip(b.iter())
+            .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
+            == 0
     }
 }
 
@@ -40,7 +43,9 @@ pub struct IPPacketUtils;
 
 impl IPPacketUtils {
     pub fn get_destination_address(packet: &[u8]) -> Option<IpAddr> {
-        if packet.is_empty() { return None; }
+        if packet.is_empty() {
+            return None;
+        }
         let version = (packet[0] >> 4) as u8;
         match version {
             4 if packet.len() >= 20 => {
@@ -58,7 +63,9 @@ impl IPPacketUtils {
     }
 
     pub fn get_source_address(packet: &[u8]) -> Option<IpAddr> {
-        if packet.is_empty() { return None; }
+        if packet.is_empty() {
+            return None;
+        }
         let version = (packet[0] >> 4) as u8;
         match version {
             4 if packet.len() >= 20 => {
@@ -76,7 +83,6 @@ impl IPPacketUtils {
     }
 }
 
-
 #[derive(Clone, Copy)]
 struct CryptoThreadConfig {
     control: usize,
@@ -92,7 +98,9 @@ pub fn configure_crypto_workers(total_threads: usize) -> bool {
     let total = total_threads.max(2);
     let control = (total / 4).clamp(1, 4);
     let data = total.saturating_sub(control).max(1);
-    CRYPTO_THREAD_CONFIG.set(CryptoThreadConfig { control, data }).is_ok()
+    CRYPTO_THREAD_CONFIG
+        .set(CryptoThreadConfig { control, data })
+        .is_ok()
 }
 
 fn crypto_thread_config() -> CryptoThreadConfig {
@@ -112,8 +120,7 @@ pub fn data_crypto_parallelism() -> usize {
     crypto_thread_config().data
 }
 
-
-use smol::channel::{bounded, Receiver, Sender};
+use smol::channel::{Receiver, Sender, bounded};
 
 struct CryptoExecutor {
     pool: rayon::ThreadPool,
@@ -131,9 +138,15 @@ impl CryptoExecutor {
         let capacity = backlog.max(threads.max(1));
         let (permit_tx, permit_rx) = bounded(capacity);
         for _ in 0..capacity {
-            permit_tx.send_blocking(()).expect("failed to seed crypto permits");
+            permit_tx
+                .send_blocking(())
+                .expect("failed to seed crypto permits");
         }
-        Self { pool, permit_tx, permit_rx }
+        Self {
+            pool,
+            permit_tx,
+            permit_rx,
+        }
     }
 
     async fn run<F, T>(&self, f: F) -> T
@@ -150,6 +163,18 @@ impl CryptoExecutor {
             let _ = permit_tx.send_blocking(());
         });
         rx.recv().await.expect("crypto worker panicked")
+    }
+
+    async fn submit<F>(&self, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.permit_rx.recv().await.expect("crypto executor closed");
+        let permit_tx = self.permit_tx.clone();
+        self.pool.spawn(move || {
+            f();
+            let _ = permit_tx.send_blocking(());
+        });
     }
 }
 
@@ -179,6 +204,13 @@ where
     DATA_CRYPTO.run(f).await
 }
 
+pub async fn crypto_data_submit<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    DATA_CRYPTO.submit(f).await
+}
+
 pub async fn crypto_async<F, T>(f: F) -> T
 where
     F: FnOnce() -> T + Send + 'static,
@@ -186,10 +218,6 @@ where
 {
     crypto_control_async(f).await
 }
-
-// ===================
-// System info helpers 
-// ===================
 
 pub fn get_total_ram() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
@@ -227,8 +255,13 @@ pub fn human_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;
     const GB: u64 = MB * 1024;
-    if bytes < KB { format!("{} B", bytes) }
-    else if bytes < MB { format!("{:.1} KB", bytes as f64 / KB as f64) }
-    else if bytes < GB { format!("{:.2} MB", bytes as f64 / MB as f64) }
-    else { format!("{:.2} GB", bytes as f64 / GB as f64) }
+    if bytes < KB {
+        format!("{} B", bytes)
+    } else if bytes < MB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else if bytes < GB {
+        format!("{:.2} MB", bytes as f64 / MB as f64)
+    } else {
+        format!("{:.2} GB", bytes as f64 / GB as f64)
+    }
 }

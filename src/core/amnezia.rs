@@ -1,10 +1,10 @@
 // AmneziaWG configuration, header protection, and traffic shaping.
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::{Bytes, BytesMut};
 use chacha20::{
-    cipher::{KeyIvInit, StreamCipher},
     ChaCha20,
+    cipher::{KeyIvInit, StreamCipher},
 };
 use rand::rngs::OsRng;
 use rand::{Rng, RngCore};
@@ -40,10 +40,7 @@ impl Range {
 
 pub fn parse_range(s: &str) -> Range {
     if let Some((min_str, max_str)) = s.split_once('-') {
-        if let (Ok(min), Ok(max)) = (
-            min_str.trim().parse::<u32>(),
-            max_str.trim().parse::<u32>(),
-        ) {
+        if let (Ok(min), Ok(max)) = (min_str.trim().parse::<u32>(), max_str.trim().parse::<u32>()) {
             if min <= max {
                 return Range { min, max };
             }
@@ -169,10 +166,18 @@ impl AmneziaConfig {
         let trailer_len = if kind != AwgKind::Transport && self.random_trailers {
             let base = padding_len.saturating_add(payload.len());
             let room = udp_window.max(DEFAULT_UDP_WINDOW).saturating_sub(base);
-            if room == 0 { 0 } else { OsRng.gen_range(0..room) }
+            if room == 0 {
+                0
+            } else {
+                OsRng.gen_range(0..room)
+            }
         } else {
             0
         };
+
+        if padding_len == 0 && trailer_len == 0 && self.header_protection_key.is_none() {
+            return payload;
+        }
 
         let mut out = BytesMut::zeroed(padding_len + payload.len() + trailer_len);
         if padding_len > 0 {
@@ -219,9 +224,8 @@ impl AmneziaConfig {
                 continue;
             }
 
-            let protected_header = u32::from_le_bytes(
-                datagram[padding_len..padding_len + 4].try_into().ok()?,
-            );
+            let protected_header =
+                u32::from_le_bytes(datagram[padding_len..padding_len + 4].try_into().ok()?);
             let candidate = if self.header_protection_key.is_some() {
                 protected_header ^ self.header_type_hash(datagram)?
             } else {
@@ -235,8 +239,8 @@ impl AmneziaConfig {
                 AwgKind::Transport | AwgKind::Initiation => datagram.len() - padding_len,
                 AwgKind::Response | AwgKind::Cookie => kind.fixed_size(),
             };
-            let mut payload = BytesMut::from(&datagram[padding_len..padding_len + message_len]);
-            if self.header_protection_key.is_some() {
+            let message = if self.header_protection_key.is_some() {
+                let mut payload = BytesMut::from(&datagram[padding_len..padding_len + message_len]);
                 let protected_len = if kind == AwgKind::Transport {
                     16
                 } else {
@@ -248,11 +252,14 @@ impl AmneziaConfig {
                     protected_len,
                     &datagram[..HEADER_PROTECTION_NONCE_SIZE],
                 );
-            }
+                payload.freeze()
+            } else {
+                datagram.slice(padding_len..padding_len + message_len)
+            };
 
             return Some(DecodedPacket {
                 kind,
-                message: payload.freeze(),
+                message,
                 wire_len: datagram.len(),
             });
         }
@@ -269,8 +276,14 @@ impl AmneziaConfig {
             self.content_padding_addition.random() as usize
         } else if self.random_trailers {
             let wire_without_padding = self.s4 + AwgKind::Transport.fixed_size() + packet.len();
-            let room = udp_window.max(DEFAULT_UDP_WINDOW).saturating_sub(wire_without_padding);
-            if room == 0 { 0 } else { OsRng.gen_range(0..room) }
+            let room = udp_window
+                .max(DEFAULT_UDP_WINDOW)
+                .saturating_sub(wire_without_padding);
+            if room == 0 {
+                0
+            } else {
+                OsRng.gen_range(0..room)
+            }
         } else {
             let aligned = (packet.len() + 15) & !15;
             aligned.saturating_sub(packet.len())

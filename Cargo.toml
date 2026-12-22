@@ -1,6 +1,6 @@
 [package]
 name = "Wireguard-W-RS"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 authors = ["NanoBee Internet Security Service"]
 
@@ -10,7 +10,6 @@ dashmap = "5.5"
 chrono = "0.4"
 futures-lite = "2.0"
 async-trait = "0.1"
-libc = "0.2"
 bytes = "1.5"
 base64 = "0.21"
 log = "0.4"
@@ -24,40 +23,50 @@ blake2 = "0.10"
 hmac = "0.12"
 digest = "0.10"
 ipnet = "2.9"
-bitvec = "1.0"
-ctrlc = "3.4"
+ctrlc = { version = "3.4", features = ["termination"] }
 patricia_tree = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+ratatui = { version = "0.29", optional = true }
+# Pure-Rust deflate (flate2 + zlib-rs): zip import in the TUI, no C code.
+zip = { version = "9.6", default-features = false, features = ["deflate"], optional = true }
 smoltcp = "0.12"
 
-# === Performance upgrades ===
 moka = { version = "0.12", features = ["sync"] }
 rayon = "1.10"
 arc-swap = "1.7"
 thiserror = "2.0"
 parking_lot = "0.12"
-#sys-info = "0.9" //Make code pure-rust
 
-#socket2 for multi-socket REUSEPORT
 socket2 = { version = "0.5", features = ["all"] }
 
-# Optional post-quantum handshake support
 ml-kem = { version = "0.3.2", features = ["getrandom", "zeroize"], optional = true }
 zeroize = { version = "1.8", features = ["derive"], optional = true }
 
-# Optional FFI
 pyo3 = { version = "0.28", features = ["extension-module"], optional = true }
-#lazy_static = "1.5.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Rpc", "Win32_System_Threading"] }
+wintun-bindings = { version = "0.7.40", features = ["verify_binary_signature"] }
 
 [features]
-default = ["cli", "amnezia"]
+default = ["cli", "amnezia", "pqc"]
 cli = []
 amnezia = []
-python = ["dep:pyo3"]
+# Short alias for `amnezia`.
+awg = ["amnezia"]
+python = ["dep:pyo3", "c-api"]
+native-windows = ["c-api"]
 c-api = []
 csharp = ["c-api"]
+# ML-KEM-512/768 hybrid handshake (prototype, on by default; disable with
+# --no-default-features for minimal/MCU builds).
 pqc = ["dep:ml-kem", "dep:zeroize"]
+# Terminal UI application (amneziawg-rs-tui): Windows and Linux.
+tui = ["amnezia", "dep:ratatui", "dep:zip"]
 
 [lib]
 name = "nblib_awg"
@@ -67,3 +76,8 @@ crate-type = ["cdylib", "rlib"]
 name = "wireguard-w-rs"
 path = "src/bin/main.rs"
 required-features = ["cli"]
+
+[[bin]]
+name = "amneziawg-rs-tui"
+path = "src/bin/tui/main.rs"
+required-features = ["tui"]

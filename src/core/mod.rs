@@ -2,8 +2,8 @@ pub mod config;
 pub mod cryptography;
 pub mod device;
 pub mod message;
-pub mod noise;
 pub mod node;
+pub mod noise;
 pub mod peer;
 #[cfg(feature = "pqc")]
 pub mod pqc;

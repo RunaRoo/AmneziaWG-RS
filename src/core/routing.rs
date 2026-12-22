@@ -1,9 +1,9 @@
 // Allowed-IP routing table.
 
 use ipnet::IpNet;
+use parking_lot::RwLock;
 use patricia_tree::PatriciaMap;
 use std::net::IpAddr;
-use parking_lot::RwLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cidr {
@@ -25,16 +25,41 @@ impl Cidr {
     }
 
     pub fn to_bit_string(&self) -> String {
-        let bytes = match self.address {
-            IpAddr::V4(ip) => ip.octets().to_vec(),
-            IpAddr::V6(ip) => ip.octets().to_vec(),
-        };
-        let mut bit_str = String::with_capacity(bytes.len() * 8);
-        for byte in bytes {
-            bit_str.push_str(&format!("{:08b}", byte));
-        }
-        bit_str[0..self.prefix as usize].to_string()
+        String::from_utf8(self.to_bit_key()).expect("bit key is ASCII")
     }
+
+    fn to_bit_key(&self) -> Vec<u8> {
+        let mut key = Vec::with_capacity(self.prefix as usize);
+        match self.address {
+            IpAddr::V4(ip) => append_bits(&mut key, &ip.octets(), self.prefix),
+            IpAddr::V6(ip) => append_bits(&mut key, &ip.octets(), self.prefix),
+        }
+        key
+    }
+}
+
+fn append_bits(out: &mut Vec<u8>, bytes: &[u8], prefix: u8) {
+    let mut remaining = prefix as usize;
+    for byte in bytes {
+        for bit in (0..8).rev() {
+            if remaining == 0 {
+                return;
+            }
+            out.push(if byte & (1 << bit) == 0 { b'0' } else { b'1' });
+            remaining -= 1;
+        }
+    }
+}
+
+fn write_bits(out: &mut [u8; 128], bytes: &[u8]) -> usize {
+    let mut index = 0;
+    for byte in bytes {
+        for bit in (0..8).rev() {
+            out[index] = if byte & (1 << bit) == 0 { b'0' } else { b'1' };
+            index += 1;
+        }
+    }
+    index
 }
 
 pub struct RoutingTable<T> {
@@ -51,7 +76,7 @@ impl<T: Clone> RoutingTable<T> {
     }
 
     pub fn insert(&self, cidr: &Cidr, value: T) {
-        let key = cidr.to_bit_string();
+        let key = cidr.to_bit_key();
         let mut guard = if cidr.address.is_ipv4() {
             self.ipv4.write()
         } else {
@@ -61,7 +86,7 @@ impl<T: Clone> RoutingTable<T> {
     }
 
     pub fn remove(&self, cidr: &Cidr) {
-        let key = cidr.to_bit_string();
+        let key = cidr.to_bit_key();
         let mut guard = if cidr.address.is_ipv4() {
             self.ipv4.write()
         } else {
@@ -71,12 +96,11 @@ impl<T: Clone> RoutingTable<T> {
     }
 
     pub fn find_best_match(&self, addr: IpAddr) -> Option<T> {
-        let full_prefix = if addr.is_ipv4() { 32 } else { 128 };
-        let search_cidr = Cidr {
-            address: addr,
-            prefix: full_prefix,
+        let mut key = [0u8; 128];
+        let key_len = match addr {
+            IpAddr::V4(ip) => write_bits(&mut key, &ip.octets()),
+            IpAddr::V6(ip) => write_bits(&mut key, &ip.octets()),
         };
-        let key = search_cidr.to_bit_string();
 
         let guard = if addr.is_ipv4() {
             self.ipv4.read()
@@ -84,7 +108,9 @@ impl<T: Clone> RoutingTable<T> {
             self.ipv6.read()
         };
 
-        guard.get_longest_common_prefix(&key).map(|(_k, v)| v.clone())
+        guard
+            .get_longest_common_prefix(&key[..key_len])
+            .map(|(_k, v)| v.clone())
     }
 
     pub fn clear(&self) {

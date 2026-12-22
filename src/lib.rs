@@ -1,14 +1,13 @@
-// WireGuard-W-RS library root
 pub mod core;
 pub mod ffi;
+pub mod library;
 
-// Public re-exports for library users (Python/C#)
+pub use crate::core::device::TunDevice;
 #[allow(unused_imports)]
 pub use crate::core::*;
-pub use crate::core::device::TunDevice;
+pub use crate::library::{AwgLibrary, LibraryStats, TcpEvent};
 
-// Optional FFI re-exports
-#[cfg(feature = "python")]
-pub use ffi::pylib::*;
 #[cfg(any(feature = "c-api", feature = "csharp"))]
 pub use ffi::cslib::*;
+#[cfg(feature = "python")]
+pub use ffi::pylib::*;

@@ -1,33 +1,33 @@
-// Wireguard-W-RS 1.0.0 CLI entry point.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+compile_error!("The native CLI supports Windows and Linux only; macOS is unsupported.");
 
 use nblib_awg::core::config::parse;
-use nblib_awg::core::device::{TunDevice, LinuxTunDevice};
+use nblib_awg::core::cryptography::{Key, generate_keypair, private_to_public_key};
+use nblib_awg::core::device::{NativeTunDevice, TunDevice};
 use nblib_awg::core::node::Node;
-use nblib_awg::core::cryptography::{generate_keypair, Key, private_to_public_key};
-use nblib_awg::core::utils::{configure_crypto_workers, control_crypto_parallelism, data_crypto_parallelism};
+use nblib_awg::core::utils::{
+    configure_crypto_workers, control_crypto_parallelism, data_crypto_parallelism,
+};
 
 use std::env;
+use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::fs::{File, OpenOptions};
 
-use log::{error, info, warn, LevelFilter};
+use log::{LevelFilter, error, info, warn};
 
-//Catch any panic/crash
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        // ── Timestamp 
         let now = chrono::Local::now();
-        let ts  = now.format("%Y-%m-%d_%H-%M-%S").to_string();  // safe for filenames
+        let ts = now.format("%Y-%m-%d_%H-%M-%S").to_string();
         let ts_human = now.format("%Y-%m-%d %H:%M:%S").to_string();
 
-        // Decode panic location and message 
-        let location = info.location()
+        let location = info
+            .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "<unknown location>".to_string());
 
-        // payload() is &dyn Any — try the two common forms
         let message: String = if let Some(s) = info.payload().downcast_ref::<&str>() {
             s.to_string()
         } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -36,14 +36,12 @@ fn install_panic_hook() {
             "(non-string panic payload)".to_string()
         };
 
-        // Capture backtrace 
         unsafe {
             std::env::set_var("RUST_BACKTRACE", "full");
         }
         let backtrace = std::backtrace::Backtrace::capture();
         let backtrace_str = format!("{backtrace}");
 
-        // Build crash summary 
         let crash_text = format!(
             "!!!CRASH REPORT — WireGuard-W-RS\n\
              ═══════════════════════════════════════════════════════════════\n\
@@ -59,14 +57,11 @@ fn install_panic_hook() {
              or build with debug symbols (remove --release) for line numbers.\n",
         );
 
-        // Write !!!CRASH_<timestamp>.txt 
         let crash_filename = format!("!!!CRASH_{ts}.txt");
         match File::create(&crash_filename) {
             Ok(mut f) => {
                 let _ = f.write_all(crash_text.as_bytes());
                 let _ = f.flush();
-                // Print to stderr so it's visible in journald / console even if
-                // the log file isn't open yet.
                 eprintln!("\n[PANIC] Crash report written to: {crash_filename}");
             }
             Err(e) => {
@@ -74,7 +69,6 @@ fn install_panic_hook() {
             }
         }
 
-        // Write STACKTRACE_<timestamp>.txt
         let stack_filename = format!("STACKTRACE_{ts}.txt");
         let stack_header = format!(
             "STACKTRACE — WireGuard-W-RS\n\
@@ -110,7 +104,6 @@ fn install_panic_hook() {
         }
 
         eprintln!("[PANIC] {info}");
-
     }));
 }
 
@@ -140,10 +133,12 @@ impl Write for TeeWriter {
     }
 }
 
-
 fn parse_buffer_size(s: &str) -> u64 {
     let lower = s.to_lowercase();
-    let cleaned: String = lower.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+    let cleaned: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
     let num: f64 = cleaned.parse().unwrap_or(32.0);
 
     if lower.contains('g') {
@@ -164,9 +159,7 @@ fn file_fingerprint(path: &std::path::Path) -> std::io::Result<u64> {
     Ok(hasher.finish())
 }
 
-
 fn main() -> std::io::Result<()> {
-    //Hooks loading first
     install_panic_hook();
 
     let args: Vec<String> = env::args().collect();
@@ -215,6 +208,22 @@ fn main() -> std::io::Result<()> {
                     std::process::exit(2);
                 }
             }
+            "--cleanup" => {
+                // Remove leftovers of crashed/killed runs without starting a tunnel.
+                match nblib_awg::core::device::platform::cleanup_all() {
+                    Ok(report) => {
+                        println!("{report}");
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Cleanup failed: {e} ({})",
+                            nblib_awg::core::device::platform::ELEVATION_HINT
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--help" | "-h" => {
                 print_help();
                 return Ok(());
@@ -223,11 +232,11 @@ fn main() -> std::io::Result<()> {
                 if i + 1 < args.len() {
                     log_level = match args[i + 1].to_lowercase().as_str() {
                         "error" => LevelFilter::Error,
-                        "warn"  => LevelFilter::Warn,
-                        "info"  => LevelFilter::Info,
+                        "warn" => LevelFilter::Warn,
+                        "info" => LevelFilter::Info,
                         "debug" => LevelFilter::Debug,
                         "trace" => LevelFilter::Trace,
-                        _       => LevelFilter::Info,
+                        _ => LevelFilter::Info,
                     };
                     i += 2;
                 } else {
@@ -278,39 +287,36 @@ fn main() -> std::io::Result<()> {
                     i += 1;
                 }
             }
-            cmd if !cmd.starts_with('-') => {
-                match cmd {
-                    "genkey" | "genpsk" => {
-                        let (priv_key, _) = generate_keypair();
-                        println!("{}", priv_key.to_base64());
-                        return Ok(());
-                    }
-                    "pubkey" => {
-                        let mut input = String::new();
-                        std::io::stdin().read_line(&mut input)?;
-                        let trimmed = input.trim();
-                        if let Ok(priv_key) = Key::try_from_base64(trimmed) {
-                            let pub_key = private_to_public_key(&priv_key);
-                            println!("{}", pub_key.to_base64());
-                        } else {
-                            eprintln!("Invalid private key format");
-                            std::process::exit(1);
-                        }
-                        return Ok(());
-                    }
-                    _ => {
-                        config_path = cmd.to_string();
-                        i += 1;
-                    }
+            cmd if !cmd.starts_with('-') => match cmd {
+                "genkey" | "genpsk" => {
+                    let (priv_key, _) = generate_keypair();
+                    println!("{}", priv_key.to_base64());
+                    return Ok(());
                 }
-            }
+                "pubkey" => {
+                    let mut input = String::new();
+                    std::io::stdin().read_line(&mut input)?;
+                    let trimmed = input.trim();
+                    if let Ok(priv_key) = Key::try_from_base64(trimmed) {
+                        let pub_key = private_to_public_key(&priv_key);
+                        println!("{}", pub_key.to_base64());
+                    } else {
+                        eprintln!("Invalid private key format");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    config_path = cmd.to_string();
+                    i += 1;
+                }
+            },
             _ => {
                 i += 1;
             }
         }
     }
 
-    // Logger 
     let log_file = if let Some(path) = log_file_path {
         Some(Arc::new(Mutex::new(
             OpenOptions::new().create(true).append(true).open(path)?,
@@ -326,8 +332,8 @@ fn main() -> std::io::Result<()> {
         .format(|buf, record| {
             let emoji = match record.level() {
                 log::Level::Error => "❌",
-                log::Level::Warn  => "⚠️",
-                log::Level::Info  => "🚀",
+                log::Level::Warn => "⚠️",
+                log::Level::Info => "🚀",
                 log::Level::Debug => "🔍",
                 log::Level::Trace => "📍",
             };
@@ -343,30 +349,30 @@ fn main() -> std::io::Result<()> {
         .target(env_logger::Target::Pipe(logger))
         .init();
 
-    info!("🌟 WireGuard-W-RS 1.0.0 — WireGuard / AmneziaWG 3.1");
-    //info!("Panic hook  : active (!!!CRASH_*.txt + STACKTRACE_*.txt on crash)");
-    let cpu_budget = if thread_budget > 0 { thread_budget.max(3) } else { num_cpus::get().max(3) };
-    let async_workers = (cpu_budget / 4).clamp(1, 4);
-    let crypto_budget = cpu_budget.saturating_sub(async_workers).max(2);
-    let _ = configure_crypto_workers(crypto_budget);
+    info!(
+        "🌟 WireGuard-W-RS {} — WireGuard / AmneziaWG 3.1",
+        env!("CARGO_PKG_VERSION")
+    );
+    let cpu_budget = if thread_budget > 0 {
+        thread_budget.max(2)
+    } else {
+        num_cpus::get().max(2)
+    };
+    let _ = configure_crypto_workers(cpu_budget);
 
-    info!("UDP workers : {} (0=auto) | thread budget: {} ({} async + {} control + {} data) | Log IPs: {}",
-          if packet_workers == 0 { "auto".to_string() } else { packet_workers.to_string() },
-          cpu_budget,
-          async_workers,
-          control_crypto_parallelism(),
-          data_crypto_parallelism(),
-          if log_ips { "enabled" } else { "disabled" });
+    info!(
+        "UDP workers : {} (0=auto) | crypto budget: {} ({} control + {} data) | Log IPs: {}",
+        if packet_workers == 0 {
+            "auto".to_string()
+        } else {
+            packet_workers.to_string()
+        },
+        cpu_budget,
+        control_crypto_parallelism(),
+        data_crypto_parallelism(),
+        if log_ips { "enabled" } else { "disabled" }
+    );
 
-    // Drive smol's global executor from a small I/O worker set. CPU-heavy work
-    for n in 0..async_workers {
-        std::thread::Builder::new()
-            .name(format!("smol-io-{}", n))
-            .spawn(move || smol::block_on(std::future::pending::<()>()))
-            .expect("failed to start async worker");
-    }
-
-    // Start node 
     smol::block_on(async {
         let path_obj = std::path::Path::new(&config_path);
         let interface_name = path_obj
@@ -389,8 +395,11 @@ fn main() -> std::io::Result<()> {
             }
         };
 
-        let device = Arc::new(LinuxTunDevice::new(&interface_name, iface_config.clone())?);
-        device.up(&peer_configs)?;
+        let device = Arc::new(NativeTunDevice::new(&interface_name, iface_config.clone())?);
+        if let Err(e) = device.up(&peer_configs) {
+            error!("Failed to bring up {}: {}", interface_name, e);
+            return Err(e);
+        }
 
         let node = Node::new(
             iface_config,
@@ -400,7 +409,8 @@ fn main() -> std::io::Result<()> {
             log_ips,
             packet_workers,
             buffer_size,
-        ).await;
+        )
+        .await;
 
         node.clone().start().await;
 
@@ -436,34 +446,55 @@ fn main() -> std::io::Result<()> {
                     }
                 }
             }).detach();
-            info!("Hot reload enabled for {} (peer-level changes)", config_path);
+            info!(
+                "Hot reload enabled for {} (peer-level changes)",
+                config_path
+            );
         }
 
+        // First Ctrl+C / close / SIGTERM: graceful shutdown (WFP removed first).
+        // A second one exits at once; the dynamic WFP session is still removed
+        // by Windows when the process ends.
         let (ctrlc_tx, ctrlc_rx) = smol::channel::bounded(1);
+        let presses = std::sync::atomic::AtomicU8::new(0);
         ctrlc::set_handler(move || {
+            if presses.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+                eprintln!("Forced exit.");
+                std::process::exit(130);
+            }
             let _ = ctrlc_tx.try_send(());
-        }).expect("Error setting Ctrl-C handler");
+        })
+        .expect("Error setting Ctrl-C handler");
 
-        info!("✅ Interface {} is active and listening. Press Ctrl+C to stop.", device.name());
+        info!(
+            "✅ Interface {} is active and listening. Press Ctrl+C to stop.",
+            device.name()
+        );
         let _ = ctrlc_rx.recv().await;
 
         info!("Shutting down gracefully...");
-        let _ = device.down();
+        node.shutdown();
         Ok::<(), std::io::Error>(())
     })
 }
 
 fn print_help() {
-    println!("🌟 WireGuard-W-RS 1.0.0 — AmneziaWG / WireGuard Rust Server");
+    println!(
+        "🌟 WireGuard-W-RS {} — AmneziaWG / WireGuard Rust Server",
+        env!("CARGO_PKG_VERSION")
+    );
     println!();
     println!("Usage: wireguard-w-rs [OPTIONS] [CONFIG_FILE]");
     println!();
     println!("Options:");
-    println!("  --gen-ml512-keypair     Generate ML-KEM-512 keypair (requires pqc feature)");
-    println!("  --gen-ml768-keypair     Generate ML-KEM-768 keypair (requires pqc feature)");
-    println!("  --packet-workers <N>     UDP receive sockets (0 = auto)");
+    println!(
+        "  --cleanup               Remove leftover firewall/route state of crashed runs and exit"
+    );
+    println!("  --gen-ml512-keypair     Generate ML-KEM-512 keypair (pqc feature, on by default)");
+    println!("  --gen-ml768-keypair     Generate ML-KEM-768 keypair (pqc feature, on by default)");
+    println!("  --packet-workers <N>     UDP receive sockets (0 = auto; Windows uses 1/family)");
     println!("  --threads <N>            Total async/crypto worker budget (minimum 3)");
-    println!("  --buffer-size <SIZE>     Memory pool (e.g. 32G, 512m, 0 = auto)");
+    println!("  --buffer-size <SIZE>     UDP socket buffer budget (e.g. 64m, 0 = auto)");
     println!("  --print-stats            Dump stats every 10s to stats.<iface>.txt");
     println!("  --log-ips                Print client IP on every handshake");
     println!("  --hot-reload             Reload peer changes when config file changes");
@@ -476,5 +507,7 @@ fn print_help() {
     println!("  genpsk                   Generate preshared key");
     println!("  pubkey                   Read private key from stdin and print public key");
     println!("Example:");
-    println!("  ./wireguard-w-rs wg0.conf --threads 12 --packet-workers 8 --hot-reload --print-stats");
+    println!(
+        "  ./wireguard-w-rs wg0.conf --threads 12 --packet-workers 8 --hot-reload --print-stats"
+    );
 }

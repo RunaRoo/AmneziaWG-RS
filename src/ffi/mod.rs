@@ -1,8 +1,10 @@
 pub mod common;
 
-// Only compile Python/C# when the feature is enabled
 #[cfg(feature = "python")]
 pub mod pylib;
 
 #[cfg(any(feature = "c-api", feature = "csharp"))]
 pub mod cslib;
+
+#[cfg(all(target_os = "windows", feature = "native-windows"))]
+pub mod native;
